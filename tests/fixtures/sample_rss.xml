@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+  <channel>
+    <title>Sample Tech Deals &amp; News</title>
+    <link>https://news.ycombinator.com/</link>
+    <item>
+      <title>Python 3.12 Performance Improvements</title>
+      <link>https://docs.python.org/3.12/whatsnew/3.12.html?utm_source=rss&amp;ref=hn</link>
+      <description>&lt;p&gt;Highlights of Python 3.12 speedups and typing enhancements.&lt;/p&gt;</description>
+      <pubDate>Tue, 30 Dec 2026 08:00:00 GMT</pubDate>
+    </item>
+    <item>
+      <title>SQLite 3.48 Release Notes</title>
+      <link>https://www.sqlite.org/releaselog/3_48_0.html</link>
+      <description>New JSON and query planner improvements in SQLite.</description>
+      <pubDate>Mon, 29 Dec 2026 12:30:00 GMT</pubDate>
+    </item>
+    <item>
+      <title>Incomplete Mystery Deal Without Details</title>
+      <link>https://github.blog/changelog/</link>
+    </item>
+  </channel>
+</rss>

@@ -1,0 +1,29 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+.pytest_cache/
+.ruff_cache/
+dist/
+build/
+*.egg-info/
+
+# Runtime data & local caches (never commit databases or transient run logs)
+storage/*.db
+storage/*.db-shm
+storage/*.db-wal
+storage/cache/
+storage/runs/
+
+# Generated static site outputs (rebuilt on each run)
+site/index.html
+site/styles.css
+site/app.js
+site/data.json
+site/audit.json
+site/.nojekyll
+
+# Local env files (secrets must stay in env vars / Actions Secrets)
+.env
+.env.*
