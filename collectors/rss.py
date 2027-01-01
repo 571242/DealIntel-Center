@@ -9,7 +9,7 @@ from html import unescape
 from urllib.parse import urljoin, urlparse
 
 from collectors.base import BaseCollector
-from collectors.http_client import RateLimitedCachedHttpClient
+from collectors.http_client import HttpClientError, RateLimitedCachedHttpClient
 from collectors.models import CollectorResult, Item
 
 _TAG_RE = re.compile(r"<[^>]+>")
@@ -258,21 +258,32 @@ class RssCollector(BaseCollector):
     def collect(self) -> CollectorResult:
         fetched_at = datetime.now(UTC).isoformat()
         try:
-            response = self.http_client.get(self.feed.url, ttl_seconds=self.feed.ttl_seconds)
+            response = self.http_client.get(
+                self.feed.url,
+                ttl_seconds=self.feed.ttl_seconds,
+                source_key=self.source_name,
+            )
             items = parse_feed_xml(response.text, self.feed)[: self.limit]
             return CollectorResult(
                 source_name=self.source_name,
                 items=items,
                 from_cache=response.from_cache,
                 fetched_at=fetched_at,
+                effective_ttl_seconds=response.effective_ttl_seconds,
+                content_changed=response.content_changed,
             )
         except Exception as exc:  # noqa: BLE001
             # Never expose query parameters (which may contain private feed tokens) in errors.
             parsed = urlparse(self.feed.url)
             safe_target = f"{parsed.scheme}://{parsed.netloc}{parsed.path}"
+            error_kind = exc.error_kind if isinstance(exc, HttpClientError) else "collector_error"
             return CollectorResult(
                 source_name=self.source_name,
                 items=[],
                 error=f"{type(exc).__name__} on {safe_target}: {exc}",
                 fetched_at=fetched_at,
+                effective_ttl_seconds=self.http_client.get_effective_ttl(
+                    self.source_name, default_ttl=self.feed.ttl_seconds
+                ),
+                error_kind=error_kind,
             )

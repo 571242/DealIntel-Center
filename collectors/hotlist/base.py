@@ -8,37 +8,16 @@ from typing import Any
 from urllib.parse import urlparse
 
 from collectors.base import BaseCollector
-from collectors.http_client import HttpResponse, RateLimitedCachedHttpClient
+from collectors.http_client import (
+    HttpClientError,
+    HttpResponse,
+    RateLimitedCachedHttpClient,
+    detect_login_wall_response,
+)
 from collectors.models import CollectorResult, Item
 
 _WHITESPACE_RE = re.compile(r"\s+")
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
-_LOGIN_PATH_MARKERS = (
-    "/login",
-    "/signin",
-    "/sign-in",
-    "/passport",
-    "/sso",
-    "/account/login",
-    "/captcha",
-    "/verify",
-    "passport.weibo.com",
-    "weibo.com/login",
-    "zhihu.com/signin",
-)
-_LOGIN_BODY_MARKERS = (
-    "passport",
-    "signin",
-    "sign in",
-    "log in",
-    "login",
-    "扫码登录",
-    "请先登录",
-    "账号登录",
-    "安全验证",
-    "人机验证",
-    "captcha",
-)
 
 
 class HotlistError(RuntimeError):
@@ -114,28 +93,12 @@ def parse_json_payload(raw_text: str, *, platform: str) -> Any:
 
 def detect_login_wall(response: HttpResponse, *, expected_json: bool = True) -> str | None:
     """Return a concise reason if the HTTP response indicates a login wall or auth redirect."""
-    if response.status_code in {401, 403}:
-        return f"HTTP {response.status_code} access denied"
-
-    headers_lower = {k.lower(): v for k, v in response.headers.items()}
-    location = headers_lower.get("location", "").lower()
-    if location and any(marker in location for marker in _LOGIN_PATH_MARKERS):
-        return "redirected to login page"
-
-    content_type = headers_lower.get("content-type", "").lower()
-    body_prefix = response.text.lstrip()[:4096]
-    body_lower = body_prefix.lower()
-    looks_like_html = (
-        "text/html" in content_type
-        or body_lower.startswith("<!doctype html")
-        or body_lower.startswith("<html")
+    return detect_login_wall_response(
+        response.status_code,
+        response.headers,
+        response.text,
+        expected_json=expected_json,
     )
-    if expected_json and looks_like_html:
-        if any(marker in body_lower for marker in _LOGIN_BODY_MARKERS):
-            return "HTML login page returned instead of JSON"
-        return "HTML page returned instead of JSON (possible login redirect)"
-
-    return None
 
 
 class BaseHotlistCollector(BaseCollector):
@@ -156,12 +119,14 @@ class BaseHotlistCollector(BaseCollector):
         source_name: str | None = None,
         ttl_seconds: int = 1800,
         limit: int = 15,
+        optional: bool | None = None,
     ) -> None:
         self.http_client = http_client
         self.url = url or self.default_url
         self.source_name = source_name or f"hotlist_{self.platform_key}"
         self.ttl_seconds = ttl_seconds
         self.limit = max(1, limit)
+        self.optional = (self.tier >= 2) if optional is None else optional
 
     def _build_extra_headers(self) -> dict[str, str]:
         return dict(self.default_headers)
@@ -187,6 +152,8 @@ class BaseHotlistCollector(BaseCollector):
                 self.url,
                 ttl_seconds=self.ttl_seconds,
                 extra_headers=self._build_extra_headers(),
+                source_key=self.source_name,
+                expected_json=self.expected_json,
             )
             self._check_response_guards(response)
             items = self.parse_response(response.text, fetched_at=fetched_at)[: self.limit]
@@ -195,8 +162,22 @@ class BaseHotlistCollector(BaseCollector):
                 items=items,
                 from_cache=response.from_cache,
                 fetched_at=fetched_at,
+                effective_ttl_seconds=response.effective_ttl_seconds,
+                content_changed=response.content_changed,
             )
         except Exception as exc:  # noqa: BLE001
+            error_kind: str | None = None
+            if isinstance(exc, HttpClientError):
+                error_kind = exc.error_kind
+            elif isinstance(exc, LoginWallError):
+                error_kind = "login_wall"
+                self.http_client.record_source_failure(self.source_name, error_kind="login_wall")
+            elif isinstance(exc, RiskControlError):
+                error_kind = "risk_control"
+                self.http_client.record_source_failure(self.source_name, error_kind="risk_control")
+            else:
+                error_kind = "collector_error"
+
             message = str(exc)
             if self.url and self.url in message:
                 message = message.replace(self.url, safe_target)
@@ -205,4 +186,8 @@ class BaseHotlistCollector(BaseCollector):
                 items=[],
                 error=f"{type(exc).__name__} on {safe_target}: {message}",
                 fetched_at=fetched_at,
+                effective_ttl_seconds=self.http_client.get_effective_ttl(
+                    self.source_name, default_ttl=self.ttl_seconds
+                ),
+                error_kind=error_kind,
             )

@@ -44,6 +44,9 @@ class CollectorResult:
     error: str | None = None
     from_cache: bool = False
     fetched_at: str = ""
+    effective_ttl_seconds: int | None = None
+    content_changed: bool | None = None
+    error_kind: str | None = None
 
     @property
     def ok(self) -> bool:

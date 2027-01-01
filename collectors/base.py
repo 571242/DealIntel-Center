@@ -9,6 +9,7 @@ class BaseCollector(ABC):
     """Base interface for all DealIntel source collectors."""
 
     source_name: str
+    optional: bool = False
 
     @abstractmethod
     def collect(self) -> CollectorResult:

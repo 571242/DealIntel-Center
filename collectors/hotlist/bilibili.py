@@ -14,7 +14,7 @@ from collectors.hotlist.base import (
     parse_unix_timestamp,
     redact_url,
 )
-from collectors.http_client import HttpResponse
+from collectors.http_client import HttpClientError, HttpResponse
 from collectors.models import CollectorResult, Item
 
 # Public hotword endpoint that does not require WBI signature forging.
@@ -160,6 +160,8 @@ class BilibiliHotlistCollector(BaseHotlistCollector):
                 self.url,
                 ttl_seconds=self.ttl_seconds,
                 extra_headers=self._build_extra_headers(),
+                source_key=self.source_name,
+                expected_json=self.expected_json,
             )
             self._check_response_guards(response)
             items = self.parse_response(response.text, fetched_at=fetched_at)[: self.limit]
@@ -168,6 +170,8 @@ class BilibiliHotlistCollector(BaseHotlistCollector):
                 items=items,
                 from_cache=response.from_cache,
                 fetched_at=fetched_at,
+                effective_ttl_seconds=response.effective_ttl_seconds,
+                content_changed=response.content_changed,
             )
         except Exception as exc:  # noqa: BLE001
             message = str(exc)
@@ -176,8 +180,18 @@ class BilibiliHotlistCollector(BaseHotlistCollector):
                     "Bilibili HTTP 412 risk-control triggered; WBI signature forging is disabled."
                 )
                 exc_name = RiskControlError.__name__
+                error_kind = "risk_control"
+                self.http_client.record_source_failure(self.source_name, error_kind="risk_control")
+            elif isinstance(exc, RiskControlError):
+                exc_name = type(exc).__name__
+                error_kind = "risk_control"
+                self.http_client.record_source_failure(self.source_name, error_kind="risk_control")
+            elif isinstance(exc, HttpClientError):
+                exc_name = type(exc).__name__
+                error_kind = exc.error_kind
             else:
                 exc_name = type(exc).__name__
+                error_kind = "collector_error"
             if self.url and self.url in message:
                 message = message.replace(self.url, safe_target)
             return CollectorResult(
@@ -185,4 +199,8 @@ class BilibiliHotlistCollector(BaseHotlistCollector):
                 items=[],
                 error=f"{exc_name} on {safe_target}: {message}",
                 fetched_at=fetched_at,
+                effective_ttl_seconds=self.http_client.get_effective_ttl(
+                    self.source_name, default_ttl=self.ttl_seconds
+                ),
+                error_kind=error_kind,
             )
