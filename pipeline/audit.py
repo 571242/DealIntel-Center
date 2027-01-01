@@ -25,6 +25,9 @@ class RunAudit:
     added_by_source: dict[str, int] = field(default_factory=dict)
     archived_expired: int = 0
     cached_sources: list[str] = field(default_factory=list)
+    source_effective_ttls: dict[str, int] = field(default_factory=dict)
+    degraded_sources: list[str] = field(default_factory=list)
+    degraded_source_reasons: dict[str, str] = field(default_factory=dict)
     status: str = "ok"
 
     def to_dict(self) -> dict[str, Any]:
@@ -43,6 +46,9 @@ class RunAudit:
             "source_coverage": round(self.source_coverage, 4),
             "failed_sources": self.failed_sources,
             "failed_source_errors": self.failed_source_errors,
+            "degraded_sources": self.degraded_sources,
+            "degraded_source_reasons": self.degraded_source_reasons,
+            "source_effective_ttls": self.source_effective_ttls,
             "added_by_source": self.added_by_source,
             "cached_sources": self.cached_sources,
         }
@@ -50,6 +56,7 @@ class RunAudit:
     def to_markdown(self) -> str:
         coverage_pct = f"{self.source_coverage * 100:.1f}%"
         failed_label = ", ".join(self.failed_sources) if self.failed_sources else "None"
+        degraded_label = ", ".join(self.degraded_sources) if self.degraded_sources else "None"
         lines = [
             f"# DealIntel Run Audit ({self.run_at})",
             "",
@@ -59,6 +66,7 @@ class RunAudit:
                 f"`{self.succeeded_sources}/{self.total_sources}` ({coverage_pct})"
             ),
             f"- **Failed Sources**: {failed_label}",
+            f"- **Degraded Sources (Login Wall)**: {degraded_label}",
             f"- **Expired & Archived**: `{self.archived_expired}`",
             "",
             "## Pipeline Metrics",
@@ -80,6 +88,16 @@ class RunAudit:
                 lines.append(f"- `{source}`: {count}")
         else:
             lines.append("- None")
+
+        if self.source_effective_ttls:
+            lines.extend(["", "## Effective Source TTLs", ""])
+            for source, ttl in sorted(self.source_effective_ttls.items()):
+                lines.append(f"- `{source}`: {ttl}s")
+
+        if self.degraded_source_reasons:
+            lines.extend(["", "## Degraded Sources (Login Wall)", ""])
+            for source, reason in sorted(self.degraded_source_reasons.items()):
+                lines.append(f"- `{source}`: {reason}")
 
         if self.failed_source_errors:
             lines.extend(["", "## Failure Details", ""])

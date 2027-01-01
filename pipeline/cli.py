@@ -6,6 +6,12 @@ import os
 import sys
 from pathlib import Path
 
+from collectors.adaptive import (
+    DEFAULT_BASE_TTL_SECONDS,
+    DEFAULT_GROWTH_FACTOR,
+    DEFAULT_MAX_TTL_SECONDS,
+    DEFAULT_MIN_TTL_SECONDS,
+)
 from collectors.hotlist import parse_hotlist_limit_env
 from pipeline.runner import PipelineConfig, run_pipeline
 from pipeline.site_generator import generate_static_site
@@ -54,8 +60,26 @@ def _build_parser() -> argparse.ArgumentParser:
     run_cmd.add_argument(
         "--cache-ttl",
         type=int,
-        default=int(os.environ.get("DEALINTEL_HTTP_CACHE_TTL", "1800")),
-        help="Local HTTP cache TTL in seconds.",
+        default=int(os.environ.get("DEALINTEL_HTTP_CACHE_TTL", str(DEFAULT_BASE_TTL_SECONDS))),
+        help="Base local HTTP cache TTL in seconds.",
+    )
+    run_cmd.add_argument(
+        "--min-cache-ttl",
+        type=int,
+        default=int(os.environ.get("DEALINTEL_MIN_CACHE_TTL", str(DEFAULT_MIN_TTL_SECONDS))),
+        help="Minimum adaptive HTTP cache TTL in seconds.",
+    )
+    run_cmd.add_argument(
+        "--max-cache-ttl",
+        type=int,
+        default=int(os.environ.get("DEALINTEL_MAX_CACHE_TTL", str(DEFAULT_MAX_TTL_SECONDS))),
+        help="Maximum adaptive HTTP cache TTL and cooldown ceiling in seconds.",
+    )
+    run_cmd.add_argument(
+        "--adaptive-ttl-growth",
+        type=float,
+        default=float(os.environ.get("DEALINTEL_ADAPTIVE_TTL_GROWTH", str(DEFAULT_GROWTH_FACTOR))),
+        help="TTL growth multiplier applied on unchanged or HTTP 304 responses.",
     )
     run_cmd.add_argument(
         "--item-ttl-hours",
@@ -124,6 +148,9 @@ def main(argv: list[str] | None = None) -> int:
         site_dir=Path(args.site_dir),
         min_request_interval=args.min_interval,
         http_cache_ttl=args.cache_ttl,
+        min_cache_ttl=args.min_cache_ttl,
+        max_cache_ttl=args.max_cache_ttl,
+        adaptive_ttl_growth=args.adaptive_ttl_growth,
         item_ttl_hours=args.item_ttl_hours,
         rss_feeds_env=os.environ.get("DEALINTEL_RSS_FEEDS"),
         hotlist_sources_env=args.hotlist_sources,

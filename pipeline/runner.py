@@ -5,6 +5,13 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
+from collectors.adaptive import (
+    DEFAULT_BASE_TTL_SECONDS,
+    DEFAULT_GROWTH_FACTOR,
+    DEFAULT_MAX_TTL_SECONDS,
+    DEFAULT_MIN_TTL_SECONDS,
+    AdaptiveTTLPolicy,
+)
 from collectors.base import BaseCollector
 from collectors.github_trending import GitHubTrendingCollector
 from collectors.hotlist import (
@@ -33,7 +40,10 @@ class PipelineConfig:
     audit_dir: Path = Path("storage/runs")
     site_dir: Path = Path("site")
     min_request_interval: float = 1.0
-    http_cache_ttl: int = 1800
+    http_cache_ttl: int = DEFAULT_BASE_TTL_SECONDS
+    min_cache_ttl: int = DEFAULT_MIN_TTL_SECONDS
+    max_cache_ttl: int = DEFAULT_MAX_TTL_SECONDS
+    adaptive_ttl_growth: float = DEFAULT_GROWTH_FACTOR
     item_ttl_hours: int = 72
     rss_feeds_env: str | None = None
     hotlist_sources_env: str | None = None
@@ -42,10 +52,18 @@ class PipelineConfig:
 
 
 def build_default_collectors(config: PipelineConfig) -> list[BaseCollector]:
+    adaptive_policy = AdaptiveTTLPolicy(
+        cache_dir=config.cache_dir,
+        min_ttl_seconds=config.min_cache_ttl,
+        base_ttl_seconds=config.http_cache_ttl,
+        max_ttl_seconds=config.max_cache_ttl,
+        growth_factor=config.adaptive_ttl_growth,
+    )
     http_client = RateLimitedCachedHttpClient(
         cache_dir=config.cache_dir,
         min_interval_seconds=config.min_request_interval,
         default_ttl_seconds=config.http_cache_ttl,
+        adaptive_policy=adaptive_policy,
     )
     active_hotlist_specs = resolve_hotlist_sources(config.hotlist_sources_env)
     active_hotlist_keys = {spec.key for spec in active_hotlist_specs}
@@ -91,7 +109,7 @@ def run_pipeline(
     )
     storage = SQLiteStorage(config.db_path, default_ttl_hours=config.item_ttl_hours)
 
-    results: list[CollectorResult] = []
+    collector_results: list[tuple[BaseCollector, CollectorResult]] = []
     for collector in active_collectors:
         try:
             res = collector.collect()
@@ -101,18 +119,32 @@ def run_pipeline(
                 items=[],
                 error=str(exc),
                 fetched_at=run_at,
+                error_kind="collector_error",
             )
-        results.append(res)
+        collector_results.append((collector, res))
 
     failed_sources: list[str] = []
     failed_source_errors: dict[str, str] = {}
+    degraded_sources: list[str] = []
+    degraded_source_reasons: dict[str, str] = {}
+    source_effective_ttls: dict[str, int] = {}
     cached_sources: list[str] = []
     raw_items: list[Item] = []
 
-    for res in results:
+    for collector, res in collector_results:
+        if res.effective_ttl_seconds is not None:
+            source_effective_ttls[res.source_name] = res.effective_ttl_seconds
+
         if not res.ok:
-            failed_sources.append(res.source_name)
-            failed_source_errors[res.source_name] = res.error or "unknown error"
+            is_optional = bool(getattr(collector, "optional", False)) or (
+                getattr(collector, "tier", 1) >= 2
+            )
+            if is_optional and res.error_kind == "login_wall":
+                degraded_sources.append(res.source_name)
+                degraded_source_reasons[res.source_name] = res.error or "login wall detected"
+            else:
+                failed_sources.append(res.source_name)
+                failed_source_errors[res.source_name] = res.error or "unknown error"
         else:
             if res.from_cache:
                 cached_sources.append(res.source_name)
@@ -172,14 +204,16 @@ def run_pipeline(
     active_items = storage.list_items(status="active")
     stored = len(active_items)
 
-    total_sources = len(results)
-    succeeded_sources = total_sources - len(failed_sources)
+    total_sources = len(collector_results)
+    succeeded_sources = sum(1 for _, res in collector_results if res.ok)
     source_coverage = (succeeded_sources / total_sources) if total_sources > 0 else 0.0
 
     if total_sources == 0 or succeeded_sources == 0:
         status = "failed"
     elif failed_sources:
         status = "partial_failure"
+    elif degraded_sources:
+        status = "degraded"
     else:
         status = "ok"
 
@@ -196,6 +230,9 @@ def run_pipeline(
         source_coverage=source_coverage,
         failed_sources=failed_sources,
         failed_source_errors=failed_source_errors,
+        degraded_sources=degraded_sources,
+        degraded_source_reasons=degraded_source_reasons,
+        source_effective_ttls=source_effective_ttls,
         added_by_source=added_by_source,
         archived_expired=expiry_outcome.archived_count,
         cached_sources=cached_sources,

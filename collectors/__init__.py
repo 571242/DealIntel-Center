@@ -1,3 +1,8 @@
+from collectors.adaptive import (
+    AdaptiveSourceState,
+    AdaptiveTTLPolicy,
+    parse_retry_after,
+)
 from collectors.base import BaseCollector
 from collectors.github_trending import GitHubTrendingCollector, parse_github_trending_html
 from collectors.hotlist import (
@@ -7,7 +12,14 @@ from collectors.hotlist import (
     build_hotlist_collectors,
     resolve_hotlist_sources,
 )
-from collectors.http_client import HttpResponse, RateLimitedCachedHttpClient
+from collectors.http_client import (
+    CooldownActiveError,
+    HttpClientError,
+    HttpResponse,
+    LoginWallHttpError,
+    RateLimitedCachedHttpClient,
+    RateLimitHttpError,
+)
 from collectors.models import CollectorResult, Item
 from collectors.rss import (
     DEFAULT_RSS_FEEDS,
@@ -19,15 +31,21 @@ from collectors.rss import (
 )
 
 __all__ = [
+    "AdaptiveSourceState",
+    "AdaptiveTTLPolicy",
     "BaseCollector",
     "BaseHotlistCollector",
     "CollectorResult",
+    "CooldownActiveError",
     "DEFAULT_RSS_FEEDS",
     "GitHubTrendingCollector",
     "HOTLIST_REGISTRY",
     "HotlistSourceSpec",
+    "HttpClientError",
     "HttpResponse",
     "Item",
+    "LoginWallHttpError",
+    "RateLimitHttpError",
     "RateLimitedCachedHttpClient",
     "RssCollector",
     "RssFeedConfig",
@@ -35,6 +53,7 @@ __all__ = [
     "filter_overlapping_rss_feeds",
     "parse_feed_xml",
     "parse_github_trending_html",
+    "parse_retry_after",
     "parse_rss_feeds_env",
     "resolve_hotlist_sources",
 ]

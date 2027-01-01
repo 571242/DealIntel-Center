@@ -6,7 +6,7 @@ from html.parser import HTMLParser
 from urllib.parse import urljoin
 
 from collectors.base import BaseCollector
-from collectors.http_client import RateLimitedCachedHttpClient
+from collectors.http_client import HttpClientError, RateLimitedCachedHttpClient
 from collectors.models import CollectorResult, Item
 
 GITHUB_BASE_URL = "https://github.com"
@@ -201,7 +201,11 @@ class GitHubTrendingCollector(BaseCollector):
     def collect(self) -> CollectorResult:
         fetched_at = datetime.now(UTC).isoformat()
         try:
-            response = self.http_client.get(self.url, ttl_seconds=self.ttl_seconds)
+            response = self.http_client.get(
+                self.url,
+                ttl_seconds=self.ttl_seconds,
+                source_key=self.source_name,
+            )
             items = parse_github_trending_html(
                 response.text,
                 source_name=self.source_name,
@@ -212,11 +216,18 @@ class GitHubTrendingCollector(BaseCollector):
                 items=items,
                 from_cache=response.from_cache,
                 fetched_at=fetched_at,
+                effective_ttl_seconds=response.effective_ttl_seconds,
+                content_changed=response.content_changed,
             )
         except Exception as exc:  # noqa: BLE001
+            error_kind = exc.error_kind if isinstance(exc, HttpClientError) else "collector_error"
             return CollectorResult(
                 source_name=self.source_name,
                 items=[],
                 error=str(exc),
                 fetched_at=fetched_at,
+                effective_ttl_seconds=self.http_client.get_effective_ttl(
+                    self.source_name, default_ttl=self.ttl_seconds
+                ),
+                error_kind=error_kind,
             )
