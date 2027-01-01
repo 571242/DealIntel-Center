@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
   pages: write
   id-token: write
   issues: write
@@ -92,6 +92,23 @@ jobs:
         with:
           path: site
 
+      - name: Commit and push daily brief data
+        if: steps.run_pipeline.outputs.exit_code == '0' || steps.run_pipeline.outputs.exit_code == '2'
+        run: |
+          if [ ! -d data ]; then
+            echo "No data/ directory generated; skipping commit."
+            exit 0
+          fi
+          git add -- data/
+          if git diff --cached --quiet; then
+            echo "No changes in data/ to commit."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "chore(data): update daily brief $(date -u +%Y-%m-%d) [skip ci]"
+          git push
+
       - name: Fail step if any collector or pipeline step failed
         if: steps.run_pipeline.outputs.exit_code != '0'
         run: |
@@ -99,14 +116,17 @@ jobs:
           exit 1
 
       - name: Notify failure via Webhook (optional)
-        if: failure() && secrets.DEALINTEL_ALERT_WEBHOOK_URL != ''
+        if: failure()
         env:
           ALERT_WEBHOOK_URL: ${{ secrets.DEALINTEL_ALERT_WEBHOOK_URL }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           python3 - <<'PY'
-          import json, os, urllib.request
-          url = os.environ["ALERT_WEBHOOK_URL"]
+          import json, os, sys, urllib.request
+          url = os.environ.get("ALERT_WEBHOOK_URL", "").strip()
+          if not url:
+              print("ALERT_WEBHOOK_URL is not configured; skipping webhook alert.")
+              sys.exit(0)
           payload = {
               "text": f"[DealIntel Center] Daily update failed or had collector errors: {os.environ['RUN_URL']}"
           }

@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 import sys
+from datetime import UTC, datetime
 from pathlib import Path
 
 from collectors.adaptive import (
@@ -13,6 +14,7 @@ from collectors.adaptive import (
     DEFAULT_MIN_TTL_SECONDS,
 )
 from collectors.hotlist import parse_hotlist_limit_env
+from pipeline.brief_exporter import export_daily_brief
 from pipeline.grader import (
     DEFAULT_AI_BASE_URL,
     DEFAULT_AI_MAX_ITEMS,
@@ -85,6 +87,14 @@ def _build_parser() -> argparse.ArgumentParser:
         "--site-dir",
         default=os.environ.get("DEALINTEL_SITE_DIR", "site"),
         help="Output directory for generated static site.",
+    )
+    run_cmd.add_argument(
+        "--brief-dir",
+        default=os.environ.get("DEALINTEL_BRIEF_DIR"),
+        help=(
+            "Optional directory for versioned daily brief JSON exports "
+            "(brief-YYYY-MM-DD.json and latest.json; env: DEALINTEL_BRIEF_DIR)."
+        ),
     )
     run_cmd.add_argument(
         "--min-interval",
@@ -205,6 +215,14 @@ def _build_parser() -> argparse.ArgumentParser:
         default=os.environ.get("DEALINTEL_SITE_DIR", "site"),
     )
     render_cmd.add_argument(
+        "--brief-dir",
+        default=os.environ.get("DEALINTEL_BRIEF_DIR"),
+        help=(
+            "Optional directory for versioned daily brief JSON exports "
+            "(brief-YYYY-MM-DD.json and latest.json; env: DEALINTEL_BRIEF_DIR)."
+        ),
+    )
+    render_cmd.add_argument(
         "--scoring-profile",
         choices=VALID_SCORING_PROFILES,
         default=_env_str("DEALINTEL_SCORING_PROFILE", DEFAULT_SCORING_PROFILE).lower(),
@@ -220,17 +238,36 @@ def _build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
+    brief_dir_arg = (args.brief_dir or "").strip()
+    brief_dir = Path(brief_dir_arg) if brief_dir_arg else None
 
     if args.command == "render":
         storage = SQLiteStorage(Path(args.db_path))
         storage.archive_expired_items()
         active_items = storage.list_items(status="active")
+        render_dt = datetime.now(UTC)
+        render_ts = render_dt.isoformat()
         index_path = generate_static_site(
             items=active_items,
             site_dir=Path(args.site_dir),
+            generated_at=render_ts,
+            now=render_dt,
             scoring_profile=args.scoring_profile,
         )
         print(f"Rendered static site to {index_path} ({len(active_items)} active items)")
+        if brief_dir is not None:
+            result = export_daily_brief(
+                items=active_items,
+                brief_dir=brief_dir,
+                audit=None,
+                generated_at=render_ts,
+                now=render_dt,
+                scoring_profile=args.scoring_profile,
+            )
+            print(
+                f"Exported daily brief to {result.dated_path} and {result.latest_path} "
+                f"({result.brief_count} brief / {result.total_active} active items)"
+            )
         return 0
 
     blockwords_file_arg = (args.blockwords_file or "").strip()
@@ -239,6 +276,7 @@ def main(argv: list[str] | None = None) -> int:
         cache_dir=Path(args.cache_dir),
         audit_dir=Path(args.audit_dir),
         site_dir=Path(args.site_dir),
+        brief_dir=brief_dir,
         min_request_interval=args.min_interval,
         http_cache_ttl=args.cache_ttl,
         min_cache_ttl=args.min_cache_ttl,

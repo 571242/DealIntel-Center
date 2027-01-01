@@ -28,6 +28,7 @@ from collectors.rss import (
 )
 from pipeline.audit import RunAudit, write_audit_logs
 from pipeline.blockwords import load_blockword_filter
+from pipeline.brief_exporter import export_daily_brief
 from pipeline.grader import (
     DEFAULT_AI_BASE_URL,
     DEFAULT_AI_MAX_ITEMS,
@@ -60,6 +61,7 @@ class PipelineConfig:
     cache_dir: Path = Path("storage/cache")
     audit_dir: Path = Path("storage/runs")
     site_dir: Path = Path("site")
+    brief_dir: Path | None = None
     min_request_interval: float = 1.0
     http_cache_ttl: int = DEFAULT_BASE_TTL_SECONDS
     min_cache_ttl: int = DEFAULT_MIN_TTL_SECONDS
@@ -402,5 +404,14 @@ def run_pipeline(
         now=run_dt,
         scoring_profile=config.scoring_profile,
     )
+    if config.brief_dir is not None:
+        export_daily_brief(
+            items=active_items,
+            brief_dir=config.brief_dir,
+            audit=audit,
+            generated_at=run_at,
+            now=run_dt,
+            scoring_profile=config.scoring_profile,
+        )
 
     return audit
