@@ -1,0 +1,33 @@
+{
+  "success": true,
+  "data": {
+    "cards": [
+      {
+        "content": [
+          {
+            "isTop": true,
+            "word": "置顶公告条目应跳过",
+            "query": "置顶公告",
+            "hotScore": "9999999",
+            "rawUrl": "https://www.baidu.com/s?wd=%E7%BD%AE%E9%A1%B6"
+          },
+          {
+            "isTop": false,
+            "word": "国产开源大模型发布新一代推理版本",
+            "query": "国产开源大模型推理版本",
+            "desc": "推理成本显著下降，支持本地量化部署。",
+            "hotScore": "4982100",
+            "rawUrl": "https://www.baidu.com/s?wd=%E5%9B%BD%E4%BA%A7%E5%BC%80%E6%BA%90%E5%A4%A7%E6%A8%A1%E5%9E%8B"
+          },
+          {
+            "isTop": false,
+            "word": "多家云厂商推出年末开发者免费额度",
+            "query": "云厂商免费额度",
+            "desc": "",
+            "hotScore": "3651200"
+          }
+        ]
+      }
+    ]
+  }
+}

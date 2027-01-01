@@ -1,0 +1,22 @@
+{
+  "hits": [
+    {
+      "objectID": "42560001",
+      "title": "Show HN: Self-hosted local-first deal intelligence center",
+      "url": "https://github.com/571242/DealIntel-Center?utm_source=hn",
+      "points": 318,
+      "num_comments": 94,
+      "author": "alice_dev",
+      "created_at": "2026-12-30T06:15:00Z"
+    },
+    {
+      "objectID": "42560002",
+      "title": "Ask HN: Best open-source tools for daily tech briefings?",
+      "url": null,
+      "points": 142,
+      "num_comments": 67,
+      "author": "bob_ops",
+      "created_at": "2026-12-30T05:00:00Z"
+    }
+  ]
+}

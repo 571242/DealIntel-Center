@@ -225,6 +225,22 @@ def parse_rss_feeds_env(raw_env: str | None) -> list[RssFeedConfig]:
     return configs or list(DEFAULT_RSS_FEEDS)
 
 
+def filter_overlapping_rss_feeds(
+    feeds: list[RssFeedConfig],
+    *,
+    active_hotlist_keys: set[str],
+    is_custom_env: bool = False,
+) -> list[RssFeedConfig]:
+    """Omit default rss_hn_frontpage when the HN Algolia hot-list collector is active."""
+    if is_custom_env or "hackernews" not in active_hotlist_keys:
+        return list(feeds)
+    return [
+        feed
+        for feed in feeds
+        if feed.name != "rss_hn_frontpage" and "hnrss.org/frontpage" not in feed.url.lower()
+    ]
+
+
 class RssCollector(BaseCollector):
     """Collects items from a configured RSS 2.0 or Atom feed."""
 

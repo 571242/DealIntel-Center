@@ -1,0 +1,28 @@
+{
+  "error": 0,
+  "msg": "",
+  "data": [
+    {
+      "id": 94210,
+      "title": "用 GitHub Actions 打造零成本每日信息简报流",
+      "summary": "无需自购服务器，利用定时工作流与 Pages 自动更新个人主页。",
+      "released_time": 1767074400,
+      "like_count": 128,
+      "comment_count": 19,
+      "author": {
+        "nickname": "效率研究员"
+      }
+    },
+    {
+      "id": 94211,
+      "title": "2026 年度高性价比开源生产力工具盘点",
+      "summary": "",
+      "released_time": 1767067200,
+      "like_count": 95,
+      "comment_count": 12,
+      "author": {
+        "nickname": "数字游民"
+      }
+    }
+  ]
+}

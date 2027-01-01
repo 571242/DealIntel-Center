@@ -1,0 +1,22 @@
+[
+  {
+    "id": 1098001,
+    "title": "Python 3.12 标准库写采集器真香，零第三方依赖跑起来超稳",
+    "url": "https://www.v2ex.com/t/1098001",
+    "replies": 86,
+    "created": 1767074400,
+    "content": "分享一下用 urllib + sqlite3 搭建每日情报中心的经验。",
+    "node": {"title": "Python"},
+    "member": {"username": "v2user1"}
+  },
+  {
+    "id": 1098002,
+    "title": "2026 年末有哪些值得入手的开源自托管工具？",
+    "url": "https://www.v2ex.com/t/1098002",
+    "replies": 134,
+    "created": 1767070800,
+    "content": "",
+    "node": {"title": "程序员"},
+    "member": {"username": "v2user2"}
+  }
+]

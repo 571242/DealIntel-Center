@@ -1,0 +1,26 @@
+{
+  "data": [
+    {
+      "target": {
+        "id": 681234567,
+        "title": "如何看待越来越多开发者回归 SQLite 与零依赖静态站架构？",
+        "excerpt": "低运维成本、可移植性强，个人项目不再盲目堆微服务。",
+        "url": "https://api.zhihu.com/questions/681234567",
+        "answer_count": 412,
+        "created": 1767070800
+      },
+      "detail_text": "1250 万热度"
+    },
+    {
+      "target": {
+        "id": 681234568,
+        "title": "2026 年有哪些真正免费且好用的开发者工具？",
+        "excerpt": "",
+        "url": "https://api.zhihu.com/questions/681234568",
+        "answer_count": 218,
+        "created": 1767060000
+      },
+      "detail_text": "680 万热度"
+    }
+  ]
+}
