@@ -122,7 +122,7 @@ def run_pipeline(
     collectors: Sequence[BaseCollector] | None = None,
     now: datetime | None = None,
 ) -> RunAudit:
-    """Execute M2 pipeline: collect -> normalize/dedupe -> store/archive -> site -> audit."""
+    """Execute M3 pipeline: collect, filter/dedupe, grade, store, render site, and audit."""
     run_dt = now or datetime.now(UTC)
     run_at = (
         run_dt.astimezone(UTC).isoformat()
@@ -178,6 +178,7 @@ def run_pipeline(
 
     hits = len(raw_items)
     filtered = 0
+    blockword_filtered = 0
     duplicates = 0
     candidates = 0
     added = 0
@@ -198,6 +199,7 @@ def run_pipeline(
             continue
         if blockword_filter.is_blocked(item):
             filtered += 1
+            blockword_filtered += 1
             continue
         canonical = normalize_url(item.url, allow_localhost=config.allow_localhost_urls)
         if canonical is None:
@@ -361,9 +363,12 @@ def run_pipeline(
         added_by_source=added_by_source,
         archived_expired=expiry_outcome.archived_count,
         cached_sources=cached_sources,
+        blockword_filtered=blockword_filtered,
         ai_graded=ai_graded,
+        ai_cache_hits=cache_reused,
         cache_reused=cache_reused,
         fallback_graded=fallback_graded,
+        expiring_soon=expiring_24h_count,
         expiring_24h_count=expiring_24h_count,
         status=status,
     )
