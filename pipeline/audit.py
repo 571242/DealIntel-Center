@@ -28,6 +28,10 @@ class RunAudit:
     source_effective_ttls: dict[str, int] = field(default_factory=dict)
     degraded_sources: list[str] = field(default_factory=list)
     degraded_source_reasons: dict[str, str] = field(default_factory=dict)
+    ai_graded: int = 0
+    cache_reused: int = 0
+    fallback_graded: int = 0
+    expiring_24h_count: int = 0
     status: str = "ok"
 
     def to_dict(self) -> dict[str, Any]:
@@ -41,6 +45,10 @@ class RunAudit:
             "filtered": self.filtered,
             "added": self.added,
             "archived_expired": self.archived_expired,
+            "ai_graded": self.ai_graded,
+            "cache_reused": self.cache_reused,
+            "fallback_graded": self.fallback_graded,
+            "expiring_24h_count": self.expiring_24h_count,
             "total_sources": self.total_sources,
             "succeeded_sources": self.succeeded_sources,
             "source_coverage": round(self.source_coverage, 4),
@@ -79,6 +87,10 @@ class RunAudit:
             f"| duplicates | {self.duplicates} |",
             f"| filtered | {self.filtered} |",
             f"| added | {self.added} |",
+            f"| ai_graded | {self.ai_graded} |",
+            f"| cache_reused | {self.cache_reused} |",
+            f"| fallback_graded | {self.fallback_graded} |",
+            f"| expiring_24h_count | {self.expiring_24h_count} |",
             "",
             "## Added By Source",
             "",

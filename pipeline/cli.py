@@ -13,9 +13,42 @@ from collectors.adaptive import (
     DEFAULT_MIN_TTL_SECONDS,
 )
 from collectors.hotlist import parse_hotlist_limit_env
+from pipeline.grader import (
+    DEFAULT_AI_BASE_URL,
+    DEFAULT_AI_MAX_ITEMS,
+    DEFAULT_AI_MODEL,
+    DEFAULT_AI_TIMEOUT,
+)
 from pipeline.runner import PipelineConfig, run_pipeline
 from pipeline.site_generator import generate_static_site
 from storage.db import SQLiteStorage
+
+
+def _env_str(name: str, default: str) -> str:
+    value = os.environ.get(name)
+    if value is None or not value.strip():
+        return default
+    return value.strip()
+
+
+def _env_float(name: str, default: float) -> float:
+    value = os.environ.get(name)
+    if value is None or not value.strip():
+        return default
+    try:
+        return float(value.strip())
+    except ValueError:
+        return default
+
+
+def _env_int(name: str, default: int) -> int:
+    value = os.environ.get(name)
+    if value is None or not value.strip():
+        return default
+    try:
+        return int(value.strip())
+    except ValueError:
+        return default
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -102,6 +135,28 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Maximum items to keep per hot-list collector (default: 15).",
     )
     run_cmd.add_argument(
+        "--ai-base-url",
+        default=_env_str("DEALINTEL_AI_BASE_URL", DEFAULT_AI_BASE_URL),
+        help="OpenAI-compatible API base URL (env: DEALINTEL_AI_BASE_URL).",
+    )
+    run_cmd.add_argument(
+        "--ai-model",
+        default=_env_str("DEALINTEL_AI_MODEL", DEFAULT_AI_MODEL),
+        help="OpenAI-compatible model name (env: DEALINTEL_AI_MODEL).",
+    )
+    run_cmd.add_argument(
+        "--ai-timeout",
+        type=float,
+        default=_env_float("DEALINTEL_AI_TIMEOUT", DEFAULT_AI_TIMEOUT),
+        help="AI grading HTTP request timeout in seconds (env: DEALINTEL_AI_TIMEOUT).",
+    )
+    run_cmd.add_argument(
+        "--ai-max-items",
+        type=int,
+        default=_env_int("DEALINTEL_AI_MAX_ITEMS", DEFAULT_AI_MAX_ITEMS),
+        help="Maximum new items to grade via AI per run (env: DEALINTEL_AI_MAX_ITEMS).",
+    )
+    run_cmd.add_argument(
         "--blockwords",
         default=os.environ.get("DEALINTEL_BLOCKWORDS"),
         help=(
@@ -169,6 +224,11 @@ def main(argv: list[str] | None = None) -> int:
         rss_feeds_env=os.environ.get("DEALINTEL_RSS_FEEDS"),
         hotlist_sources_env=args.hotlist_sources,
         hotlist_limit=max(1, args.hotlist_limit),
+        ai_api_key=os.environ.get("DEALINTEL_AI_API_KEY"),
+        ai_base_url=args.ai_base_url,
+        ai_model=args.ai_model,
+        ai_timeout=max(1.0, args.ai_timeout),
+        ai_max_items=max(0, args.ai_max_items),
         blockwords_env=args.blockwords,
         blockwords_file=Path(blockwords_file_arg) if blockwords_file_arg else None,
     )

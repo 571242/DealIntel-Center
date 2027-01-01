@@ -75,6 +75,13 @@ class StoredItem:
     last_seen: str
     expire_at: str
     status: str
+    value_score: int = 50
+    offer_type: str = "直接免费"
+    expiring_24h: bool = False
+    deadline_at: str | None = None
+    graded_at: str | None = None
+    grade_model: str | None = None
+    grade_source: str | None = None
     title_fingerprint: str = ""
     sources: list[str] = field(default_factory=list)
     source_urls: dict[str, str] = field(default_factory=dict)
@@ -102,6 +109,13 @@ class StoredItem:
             "last_seen": self.last_seen,
             "expire_at": self.expire_at,
             "status": self.status,
+            "value_score": self.value_score,
+            "offer_type": self.offer_type,
+            "expiring_24h": self.expiring_24h,
+            "deadline_at": self.deadline_at,
+            "graded_at": self.graded_at,
+            "grade_model": self.grade_model,
+            "grade_source": self.grade_source,
             "title_fingerprint": self.title_fingerprint,
             "sources": list(self.sources),
             "source_urls": dict(self.source_urls),
@@ -156,6 +170,13 @@ class SQLiteStorage:
                     last_seen TEXT NOT NULL,
                     expire_at TEXT NOT NULL,
                     status TEXT NOT NULL CHECK(status IN ('active', 'expired', 'archived')),
+                    value_score INTEGER NOT NULL DEFAULT 50,
+                    offer_type TEXT NOT NULL DEFAULT '直接免费',
+                    expiring_24h INTEGER NOT NULL DEFAULT 0,
+                    deadline_at TEXT,
+                    graded_at TEXT,
+                    grade_model TEXT,
+                    grade_source TEXT,
                     title_fingerprint TEXT NOT NULL DEFAULT '',
                     sources_json TEXT NOT NULL DEFAULT '[]',
                     source_urls_json TEXT NOT NULL DEFAULT '{}',
@@ -198,17 +219,26 @@ class SQLiteStorage:
 
     @staticmethod
     def _migrate_schema(conn: sqlite3.Connection) -> None:
-        """Idempotently add M3 identity columns and lookup indexes without rebuilding items."""
+        """Idempotently add M3 grading, expiry, and identity columns without rebuilding items."""
         existing_columns = {
             str(row["name"])
             for row in conn.execute("PRAGMA table_info(items)").fetchall()
         }
-        if "title_fingerprint" not in existing_columns:
-            conn.execute("ALTER TABLE items ADD COLUMN title_fingerprint TEXT NOT NULL DEFAULT ''")
-        if "sources_json" not in existing_columns:
-            conn.execute("ALTER TABLE items ADD COLUMN sources_json TEXT NOT NULL DEFAULT '[]'")
-        if "source_urls_json" not in existing_columns:
-            conn.execute("ALTER TABLE items ADD COLUMN source_urls_json TEXT NOT NULL DEFAULT '{}'")
+        migrations: tuple[tuple[str, str], ...] = (
+            ("value_score", "INTEGER NOT NULL DEFAULT 50"),
+            ("offer_type", "TEXT NOT NULL DEFAULT '直接免费'"),
+            ("expiring_24h", "INTEGER NOT NULL DEFAULT 0"),
+            ("deadline_at", "TEXT"),
+            ("graded_at", "TEXT"),
+            ("grade_model", "TEXT"),
+            ("grade_source", "TEXT"),
+            ("title_fingerprint", "TEXT NOT NULL DEFAULT ''"),
+            ("sources_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("source_urls_json", "TEXT NOT NULL DEFAULT '{}'"),
+        )
+        for col_name, col_def in migrations:
+            if col_name not in existing_columns:
+                conn.execute(f"ALTER TABLE items ADD COLUMN {col_name} {col_def}")
 
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_items_canonical_url ON items(canonical_url)"
@@ -295,10 +325,46 @@ class SQLiteStorage:
             last_seen=str(row["last_seen"]),
             expire_at=str(row["expire_at"]),
             status=str(row["status"]),
+            value_score=int(row["value_score"]),
+            offer_type=str(row["offer_type"]),
+            expiring_24h=bool(row["expiring_24h"]),
+            deadline_at=row["deadline_at"],
+            graded_at=row["graded_at"],
+            grade_model=row["grade_model"],
+            grade_source=row["grade_source"],
             title_fingerprint=fp,
             sources=_parse_sources_json(sources_raw, source),
             source_urls=_parse_source_urls_json(source_urls_raw, source, url),
         )
+
+    def get_item_by_identity(
+        self,
+        *,
+        source: str | None = None,
+        canonical_url: str,
+        title_fingerprint: str | None = None,
+    ) -> StoredItem | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT * FROM items
+                WHERE canonical_url = ?
+                ORDER BY CASE WHEN status = 'active' THEN 0 ELSE 1 END, id ASC
+                LIMIT 1
+                """,
+                (canonical_url,),
+            ).fetchone()
+            if row is None and title_fingerprint:
+                row = conn.execute(
+                    """
+                    SELECT * FROM items
+                    WHERE title_fingerprint = ?
+                    ORDER BY CASE WHEN status = 'active' THEN 0 ELSE 1 END, id ASC
+                    LIMIT 1
+                    """,
+                    (title_fingerprint,),
+                ).fetchone()
+        return self._row_to_item(row) if row is not None else None
 
     def upsert_item(
         self,
@@ -315,6 +381,13 @@ class SQLiteStorage:
         raw: dict[str, Any],
         now: datetime | None = None,
         expire_at: datetime | None = None,
+        value_score: int = 50,
+        offer_type: str = "直接免费",
+        expiring_24h: bool = False,
+        deadline_at: str | None = None,
+        graded_at: str | None = None,
+        grade_model: str | None = None,
+        grade_source: str | None = None,
         title_fingerprint: str | None = None,
         sources: Sequence[str] | None = None,
         source_urls: dict[str, str] | None = None,
@@ -323,6 +396,8 @@ class SQLiteStorage:
         now_iso = self._to_iso(now_dt)
         expire_iso = self._to_iso(expire_at or (now_dt + timedelta(hours=self.default_ttl_hours)))
         raw_json = json.dumps(raw, ensure_ascii=False, sort_keys=True)
+        clamped_score = max(0, min(100, int(value_score)))
+        expiring_flag = 1 if expiring_24h else 0
         fp = (
             title_fingerprint
             if title_fingerprint is not None
@@ -373,8 +448,14 @@ class SQLiteStorage:
                         source, canonical_url, url, title, category_hint,
                         channel, summary, credibility, published_at, raw_json,
                         first_seen, last_seen, expire_at, status,
+                        value_score, offer_type, expiring_24h, deadline_at,
+                        graded_at, grade_model, grade_source,
                         title_fingerprint, sources_json, source_urls_json
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?)
+                    ) VALUES (
+                        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active',
+                        ?, ?, ?, ?, ?, ?, ?,
+                        ?, ?, ?
+                    )
                     """,
                     (
                         source,
@@ -390,6 +471,13 @@ class SQLiteStorage:
                         now_iso,
                         now_iso,
                         expire_iso,
+                        clamped_score,
+                        offer_type,
+                        expiring_flag,
+                        deadline_at,
+                        graded_at,
+                        grade_model,
+                        grade_source,
                         fp,
                         sources_json,
                         source_urls_json,
@@ -412,7 +500,6 @@ class SQLiteStorage:
             existing_fp = str(existing["title_fingerprint"] or "")
             prev_status = str(existing["status"])
             reactivated = prev_status != "active"
-
             merged_sources = _merge_source_list(
                 _parse_sources_json(existing["sources_json"], existing_source),
                 incoming_sources,
@@ -449,6 +536,13 @@ class SQLiteStorage:
                         last_seen = ?,
                         expire_at = ?,
                         status = 'active',
+                        value_score = ?,
+                        offer_type = ?,
+                        expiring_24h = ?,
+                        deadline_at = ?,
+                        graded_at = COALESCE(?, graded_at),
+                        grade_model = COALESCE(?, grade_model),
+                        grade_source = COALESCE(?, grade_source),
                         title_fingerprint = ?,
                         sources_json = ?,
                         source_urls_json = ?
@@ -465,6 +559,13 @@ class SQLiteStorage:
                         raw_json,
                         now_iso,
                         expire_iso,
+                        clamped_score,
+                        offer_type,
+                        expiring_flag,
+                        deadline_at,
+                        graded_at,
+                        grade_model,
+                        grade_source,
                         updated_fp,
                         sources_json,
                         source_urls_json,
@@ -480,6 +581,11 @@ class SQLiteStorage:
                         last_seen = ?,
                         expire_at = ?,
                         status = 'active',
+                        expiring_24h = ?,
+                        deadline_at = COALESCE(deadline_at, ?),
+                        graded_at = COALESCE(graded_at, ?),
+                        grade_model = COALESCE(grade_model, ?),
+                        grade_source = COALESCE(grade_source, ?),
                         title_fingerprint = ?,
                         sources_json = ?,
                         source_urls_json = ?
@@ -489,6 +595,11 @@ class SQLiteStorage:
                         published_at,
                         now_iso,
                         expire_iso,
+                        expiring_flag,
+                        deadline_at,
+                        graded_at,
+                        grade_model,
+                        grade_source,
                         updated_fp,
                         sources_json,
                         source_urls_json,
