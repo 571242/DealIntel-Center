@@ -9,6 +9,14 @@ from typing import Any
 
 from pipeline.audit import RunAudit
 from pipeline.channels import CHANNELS, CREDIBILITY_UNVERIFIED
+from pipeline.grader import (
+    DEFAULT_SCORING_PROFILE,
+    NEWS_CHANNELS,
+    SCORING_PROFILE_FRESH_NEWS_FIRST,
+    is_deal_discussion,
+    normalize_scoring_profile,
+    parse_iso_datetime,
+)
 from storage.db import StoredItem
 
 BRIEF_MIN_TARGET = 6
@@ -17,6 +25,14 @@ BRIEF_MAX_PER_SOURCE = 2
 BRIEF_EXPIRING_24H_BOOST = 25
 BRIEF_CORROBORATION_BONUS_PER_SOURCE = 8
 BRIEF_CORROBORATION_MAX_EXTRA_SOURCES = 3
+FRESH_NEWS_BOOST_6H = 24
+FRESH_NEWS_BOOST_24H = 14
+FRESH_NEWS_DECAY_24H = -6
+FRESH_NEWS_DECAY_48H = -12
+FRESH_DEAL_DECAY_24H = -10
+FRESH_DEAL_DECAY_48H = -16
+FRESH_EXPIRING_24H_BOOST = 6
+FRESH_DEAL_DISCUSSION_PENALTY = 22
 _DEFAULT_LEGACY_SCORE = 50
 _DEFAULT_LEGACY_OFFER_TYPE = "直接免费"
 
@@ -97,26 +113,100 @@ def _has_m3_ranking_signal(item: StoredItem) -> bool:
     )
 
 
-def compute_brief_composite_score(item: StoredItem) -> int:
+def _ensure_utc(dt: datetime) -> datetime:
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
+
+
+def _item_age_hours(item: StoredItem, now: datetime) -> float | None:
+    raw_ts = item.published_at or item.first_seen or item.last_seen
+    pub_dt = parse_iso_datetime(raw_ts)
+    if pub_dt is None:
+        return None
+    now_utc = _ensure_utc(now)
+    return max(0.0, (now_utc - pub_dt).total_seconds() / 3600.0)
+
+
+def compute_brief_composite_score(
+    item: StoredItem,
+    *,
+    now: datetime | None = None,
+    scoring_profile: str = DEFAULT_SCORING_PROFILE,
+) -> int:
     """Compute deterministic composite M3 priority score for brief ranking."""
+    profile = normalize_scoring_profile(scoring_profile)
     base_score = (
         max(0, min(100, int(item.value_score)))
         if item.value_score is not None
         else _DEFAULT_LEGACY_SCORE
     )
-    expiry_boost = BRIEF_EXPIRING_24H_BOOST if item.expiring_24h else 0
     extra_sources = max(0, len(_item_sources(item)) - 1)
     corroboration_bonus = (
         min(extra_sources, BRIEF_CORROBORATION_MAX_EXTRA_SOURCES)
         * BRIEF_CORROBORATION_BONUS_PER_SOURCE
     )
-    return base_score + expiry_boost + corroboration_bonus
+    if profile != SCORING_PROFILE_FRESH_NEWS_FIRST:
+        expiry_boost = BRIEF_EXPIRING_24H_BOOST if item.expiring_24h else 0
+        return base_score + expiry_boost + corroboration_bonus
+
+    now_utc = _ensure_utc(now or datetime.now(UTC))
+    raw = item.raw or {}
+    description = str(raw.get("description") or item.summary or "")
+    discussion = is_deal_discussion(
+        title=item.title,
+        description=description,
+        channel=item.channel,
+        raw=raw,
+    )
+    expiry_boost = FRESH_EXPIRING_24H_BOOST if (item.expiring_24h and not discussion) else 0
+    discussion_penalty = FRESH_DEAL_DISCUSSION_PENALTY if discussion else 0
+
+    freshness_delta = 0
+    age_hours = _item_age_hours(item, now_utc)
+    if age_hours is not None:
+        if item.channel in NEWS_CHANNELS:
+            if age_hours <= 6.0:
+                freshness_delta = FRESH_NEWS_BOOST_6H
+            elif age_hours <= 24.0:
+                freshness_delta = FRESH_NEWS_BOOST_24H
+            elif age_hours <= 48.0:
+                freshness_delta = FRESH_NEWS_DECAY_24H
+            else:
+                freshness_delta = FRESH_NEWS_DECAY_48H
+        else:
+            if age_hours > 48.0:
+                freshness_delta = FRESH_DEAL_DECAY_48H
+            elif age_hours > 24.0:
+                freshness_delta = FRESH_DEAL_DECAY_24H
+
+    return base_score + expiry_boost + corroboration_bonus + freshness_delta - discussion_penalty
 
 
-def _rank_key(item: StoredItem) -> tuple[int, int, int, int, float, int]:
+def _rank_key(
+    item: StoredItem,
+    *,
+    now: datetime | None = None,
+    scoring_profile: str = DEFAULT_SCORING_PROFILE,
+) -> tuple[int, float, int, int, float, int]:
+    profile = normalize_scoring_profile(scoring_profile)
+    composite = compute_brief_composite_score(
+        item,
+        now=now,
+        scoring_profile=profile,
+    )
+    if profile == SCORING_PROFILE_FRESH_NEWS_FIRST:
+        return (
+            -composite,
+            -_recency_timestamp(item),
+            0 if item.channel in NEWS_CHANNELS else 1,
+            -len(_item_sources(item)),
+            float(-(item.value_score if item.value_score is not None else 0)),
+            item.id,
+        )
     return (
-        -compute_brief_composite_score(item),
-        0 if item.expiring_24h else 1,
+        -composite,
+        0.0 if item.expiring_24h else 1.0,
         -len(_item_sources(item)),
         -(item.value_score if item.value_score is not None else 0),
         -_recency_timestamp(item),
@@ -163,15 +253,24 @@ def select_brief_items(
     items: list[StoredItem],
     max_items: int = BRIEF_MAX_ITEMS,
     max_per_source: int = BRIEF_MAX_PER_SOURCE,
+    *,
+    now: datetime | None = None,
+    scoring_profile: str = DEFAULT_SCORING_PROFILE,
 ) -> list[StoredItem]:
     """Select up to 8 diverse, high-value items for the homepage brief without fabricating."""
+    profile = normalize_scoring_profile(scoring_profile)
     if not items or max_items <= 0:
         return []
 
     if not any(_has_m3_ranking_signal(item) for item in items):
         return _select_round_robin_by_recency(items, max_items=max_items)
 
-    ranked = sorted(items, key=_rank_key)
+    ref_now = _ensure_utc(now or datetime.now(UTC))
+
+    def _key(candidate: StoredItem) -> tuple[int, float, int, int, float, int]:
+        return _rank_key(candidate, now=ref_now, scoring_profile=profile)
+
+    ranked = sorted(items, key=_key)
     if len(ranked) <= max_items:
         return ranked
 
@@ -196,7 +295,7 @@ def select_brief_items(
                 selected_ids.add(item.id)
                 if len(selected) >= max_items:
                     break
-        selected.sort(key=_rank_key)
+        selected.sort(key=_key)
 
     return selected
 
@@ -773,15 +872,32 @@ def generate_static_site(
     site_dir: Path,
     audit: RunAudit | None = None,
     generated_at: str | None = None,
+    now: datetime | None = None,
+    scoring_profile: str = DEFAULT_SCORING_PROFILE,
 ) -> Path:
     """Render framework-free HTML, CSS, JS, and JSON data files into site_dir."""
+    profile = normalize_scoring_profile(scoring_profile)
     site_dir = Path(site_dir)
     site_dir.mkdir(parents=True, exist_ok=True)
-    ts = generated_at or datetime.now(UTC).isoformat()
+    if now is not None:
+        ref_now = _ensure_utc(now)
+    elif generated_at is not None:
+        ref_now = parse_iso_datetime(generated_at) or datetime.now(UTC)
+    else:
+        ref_now = datetime.now(UTC)
+    ts = generated_at or ref_now.isoformat()
 
-    brief_items = select_brief_items(items, max_items=BRIEF_MAX_ITEMS)
+    brief_items = select_brief_items(
+        items,
+        max_items=BRIEF_MAX_ITEMS,
+        now=ref_now,
+        scoring_profile=profile,
+    )
     by_channel: dict[str, list[StoredItem]] = {channel: [] for channel in CHANNELS}
-    for item in sorted(items, key=_rank_key):
+    for item in sorted(
+        items,
+        key=lambda candidate: _rank_key(candidate, now=ref_now, scoring_profile=profile),
+    ):
         by_channel.setdefault(item.channel, []).append(item)
     expiring_24h_count = sum(1 for item in items if item.expiring_24h)
 
@@ -936,6 +1052,7 @@ def generate_static_site(
 
     data_payload: dict[str, Any] = {
         "generated_at": ts,
+        "scoring_profile": profile,
         "brief_count": len(brief_items),
         "total_active": len(items),
         "expiring_24h_count": expiring_24h_count,
@@ -943,7 +1060,11 @@ def generate_static_site(
         "brief": [
             {
                 **item.to_dict(),
-                "composite_score": compute_brief_composite_score(item),
+                "composite_score": compute_brief_composite_score(
+                    item,
+                    now=ref_now,
+                    scoring_profile=profile,
+                ),
             }
             for item in brief_items
         ],

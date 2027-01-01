@@ -33,10 +33,12 @@ from pipeline.grader import (
     DEFAULT_AI_MAX_ITEMS,
     DEFAULT_AI_MODEL,
     DEFAULT_AI_TIMEOUT,
+    DEFAULT_SCORING_PROFILE,
     GraderConfig,
     ItemGrader,
     compute_expire_at,
     is_expiring_within_24h,
+    normalize_scoring_profile,
 )
 from pipeline.normalize import normalize_url, title_fingerprint
 from pipeline.site_generator import generate_static_site
@@ -75,6 +77,10 @@ class PipelineConfig:
     ai_model: str = DEFAULT_AI_MODEL
     ai_timeout: float = DEFAULT_AI_TIMEOUT
     ai_max_items: int = DEFAULT_AI_MAX_ITEMS
+    scoring_profile: str = DEFAULT_SCORING_PROFILE
+
+    def __post_init__(self) -> None:
+        self.scoring_profile = normalize_scoring_profile(self.scoring_profile)
 
 
 def build_default_collectors(config: PipelineConfig) -> list[BaseCollector]:
@@ -244,6 +250,7 @@ def run_pipeline(
             model=config.ai_model,
             timeout=config.ai_timeout,
             max_items=config.ai_max_items,
+            scoring_profile=config.scoring_profile,
         )
     )
     ai_graded = 0
@@ -392,6 +399,8 @@ def run_pipeline(
         site_dir=config.site_dir,
         audit=audit,
         generated_at=run_at,
+        now=run_dt,
+        scoring_profile=config.scoring_profile,
     )
 
     return audit
