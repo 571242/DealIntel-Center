@@ -27,10 +27,20 @@ from collectors.rss import (
     parse_rss_feeds_env,
 )
 from pipeline.audit import RunAudit, write_audit_logs
+from pipeline.blockwords import load_blockword_filter
 from pipeline.channels import build_plain_summary, determine_credibility, map_channel
-from pipeline.normalize import normalize_url
+from pipeline.normalize import normalize_url, title_fingerprint
 from pipeline.site_generator import generate_static_site
 from storage.db import SQLiteStorage
+
+
+@dataclass(slots=True)
+class _BatchCandidate:
+    item: Item
+    canonical_url: str
+    title_fingerprint: str
+    sources: list[str]
+    source_urls: dict[str, str]
 
 
 @dataclass(slots=True)
@@ -48,6 +58,8 @@ class PipelineConfig:
     rss_feeds_env: str | None = None
     hotlist_sources_env: str | None = None
     hotlist_limit: int = DEFAULT_HOTLIST_LIMIT
+    blockwords_env: str | None = None
+    blockwords_file: Path | None = None
     allow_localhost_urls: bool = False
 
 
@@ -157,33 +169,67 @@ def run_pipeline(
     added = 0
     added_by_source: dict[str, int] = {}
 
-    seen_identities: set[tuple[str, str]] = set()
-    normalized_batch: list[tuple[Item, str]] = []
+    blockword_filter = load_blockword_filter(
+        config.blockwords_env,
+        config.blockwords_file,
+    )
+
+    seen_by_url: dict[str, int] = {}
+    seen_by_fp: dict[str, int] = {}
+    normalized_batch: list[_BatchCandidate] = []
 
     for item in raw_items:
         if not item.title or not item.source:
+            filtered += 1
+            continue
+        if blockword_filter.is_blocked(item):
             filtered += 1
             continue
         canonical = normalize_url(item.url, allow_localhost=config.allow_localhost_urls)
         if canonical is None:
             filtered += 1
             continue
-        identity = (item.source, canonical)
-        if identity in seen_identities:
+        fp = title_fingerprint(item.title)
+
+        matched_idx = seen_by_url.get(canonical)
+        if matched_idx is None and fp:
+            matched_idx = seen_by_fp.get(fp)
+
+        if matched_idx is not None:
+            candidate = normalized_batch[matched_idx]
+            if item.source not in candidate.sources:
+                candidate.sources.append(item.source)
+            candidate.source_urls.setdefault(item.source, item.url)
+            seen_by_url.setdefault(canonical, matched_idx)
+            if fp:
+                seen_by_fp.setdefault(fp, matched_idx)
             duplicates += 1
             continue
-        seen_identities.add(identity)
-        normalized_batch.append((item, canonical))
+
+        idx = len(normalized_batch)
+        normalized_batch.append(
+            _BatchCandidate(
+                item=item,
+                canonical_url=canonical,
+                title_fingerprint=fp,
+                sources=[item.source],
+                source_urls={item.source: item.url},
+            )
+        )
+        seen_by_url[canonical] = idx
+        if fp:
+            seen_by_fp[fp] = idx
 
     candidates = len(normalized_batch)
 
-    for item, canonical in normalized_batch:
+    for entry in normalized_batch:
+        item = entry.item
         channel = map_channel(item.category_hint)
         credibility = determine_credibility(item)
         summary = build_plain_summary(item, credibility)
         outcome = storage.upsert_item(
             source=item.source,
-            canonical_url=canonical,
+            canonical_url=entry.canonical_url,
             url=item.url,
             title=item.title,
             category_hint=item.category_hint,
@@ -193,6 +239,9 @@ def run_pipeline(
             published_at=item.published_at,
             raw=item.raw,
             now=run_dt,
+            title_fingerprint=entry.title_fingerprint,
+            sources=entry.sources,
+            source_urls=entry.source_urls,
         )
         if outcome.is_new:
             added += 1
