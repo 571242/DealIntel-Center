@@ -44,19 +44,24 @@ UNCOVERED_SOURCES: tuple[UncoveredSourceNotice, ...] = (
 )
 
 
+def _rank_key(item: StoredItem) -> tuple[int, int]:
+    return (0 if item.expiring_24h else 1, -item.value_score)
+
+
 def select_brief_items(
     items: list[StoredItem],
     max_items: int = BRIEF_MAX_ITEMS,
 ) -> list[StoredItem]:
-    """Select up to 8 diverse items for the homepage brief without fabricating entries."""
-    if len(items) <= max_items:
-        return list(items)
+    """Select up to 8 diverse, high-value items for the homepage brief without fabricating."""
+    ranked = sorted(items, key=_rank_key)
+    if len(ranked) <= max_items:
+        return ranked
 
     # Prefer source diversity in the brief so one feed does not crowd out others.
     selected: list[StoredItem] = []
     seen_ids: set[int] = set()
     by_source: dict[str, list[StoredItem]] = {}
-    for item in items:
+    for item in ranked:
         by_source.setdefault(item.source, []).append(item)
 
     source_order = list(by_source.keys())
@@ -92,11 +97,19 @@ def _badge_class(credibility: str) -> str:
 
 def _render_brief_card(item: StoredItem) -> str:
     pub_label = item.published_at[:10] if item.published_at else item.first_seen[:10]
+    urgent_badge = (
+        '\n    <span class="badge badge-urgent">24h 临期</span>' if item.expiring_24h else ""
+    )
+    card_cls = "brief-card is-expiring" if item.expiring_24h else "brief-card"
     return (
-        f'<article class="brief-card" data-channel="{_esc(item.channel)}" '
-        f'data-source="{_esc(item.source)}">\n'
+        f'<article class="{card_cls}" data-channel="{_esc(item.channel)}" '
+        f'data-source="{_esc(item.source)}" data-offer-type="{_esc(item.offer_type)}" '
+        f'data-expiring-24h="{str(item.expiring_24h).lower()}">\n'
         f'  <div class="card-meta">\n'
         f'    <span class="chip">{_esc(item.channel)}</span>\n'
+        f'    <span class="badge badge-offer">{_esc(item.offer_type)}</span>\n'
+        f'    <span class="badge badge-score">价值 {item.value_score}</span>'
+        f"{urgent_badge}\n"
         f'    <span class="{_badge_class(item.credibility)}">{_esc(item.credibility)}</span>\n'
         f'    <span class="meta-source">{_esc(item.source)}</span>\n'
         f'    <time datetime="{_esc(item.published_at or item.first_seen)}">'
@@ -115,13 +128,23 @@ def _render_brief_card(item: StoredItem) -> str:
 
 def _render_channel_item(item: StoredItem) -> str:
     pub_label = item.published_at[:10] if item.published_at else item.first_seen[:10]
+    urgent_badge = (
+        '<span class="badge badge-urgent">24h 临期</span>' if item.expiring_24h else ""
+    )
     return (
         f'<li class="channel-item" data-title="{_esc(item.title.lower())}" '
-        f'data-summary="{_esc(item.summary.lower())}">\n'
+        f'data-summary="{_esc(item.summary.lower())}" '
+        f'data-offer-type="{_esc(item.offer_type)}" '
+        f'data-expiring-24h="{str(item.expiring_24h).lower()}">\n'
         f'  <div class="item-row">\n'
         f'    <a class="item-title" href="{_esc(item.url)}" target="_blank" '
         f'rel="noopener noreferrer">{_esc(item.title)}</a>\n'
-        f'    <span class="{_badge_class(item.credibility)}">{_esc(item.credibility)}</span>\n'
+        f'    <div class="item-badges">\n'
+        f'      <span class="badge badge-offer">{_esc(item.offer_type)}</span>\n'
+        f'      <span class="badge badge-score">价值 {item.value_score}</span>\n'
+        f"      {urgent_badge}\n"
+        f'      <span class="{_badge_class(item.credibility)}">{_esc(item.credibility)}</span>\n'
+        f"    </div>\n"
         f"  </div>\n"
         f'  <p class="item-summary">{_esc(item.summary)}</p>\n'
         f'  <div class="item-meta">来源：{_esc(item.source)} · 日期：{_esc(pub_label)}</div>\n'
@@ -296,6 +319,32 @@ section {
   color: var(--warn-text);
 }
 
+.badge-offer {
+  background: #f3e8ff;
+  color: #6b21a8;
+}
+
+.badge-score {
+  background: var(--surface-muted);
+  color: var(--text);
+}
+
+.badge-urgent {
+  background: var(--err-bg);
+  color: var(--err-text);
+}
+
+.brief-card.is-expiring {
+  border-color: #fca5a5;
+}
+
+.item-badges {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-start;
+  gap: 4px;
+}
+
 .brief-card h3 {
   margin: 0;
   font-size: 1rem;
@@ -417,9 +466,9 @@ section {
 
 .item-row {
   display: flex;
-  justify-content: space-between;
+  flex-direction: column;
   align-items: flex-start;
-  gap: 8px;
+  gap: 6px;
 }
 
 .item-title {
@@ -534,8 +583,9 @@ def generate_static_site(
 
     brief_items = select_brief_items(items, max_items=BRIEF_MAX_ITEMS)
     by_channel: dict[str, list[StoredItem]] = {channel: [] for channel in CHANNELS}
-    for item in items:
+    for item in sorted(items, key=_rank_key):
         by_channel.setdefault(item.channel, []).append(item)
+    expiring_24h_count = sum(1 for item in items if item.expiring_24h)
 
     if brief_items:
         brief_html = "\n".join(_render_brief_card(item) for item in brief_items)
@@ -597,6 +647,9 @@ def generate_static_site(
             f'  <span class="health-pill">在库活跃：{audit.stored}</span>\n'
             f'  <span class="health-pill">去重：{audit.duplicates}</span>\n'
             f'  <span class="health-pill">过滤：{audit.filtered}</span>\n'
+            f'  <span class="health-pill">24h 临期：{audit.expiring_24h_count}</span>\n'
+            f'  <span class="health-pill">分级：AI {audit.ai_graded} / '
+            f"复用 {audit.cache_reused} / 规则 {audit.fallback_graded}</span>\n"
             f"  {failed_pill}\n"
             "</div>"
         )
@@ -604,6 +657,7 @@ def generate_static_site(
         health_html = (
             '<div class="run-health" aria-label="站点状态">\n'
             f'  <span class="health-pill">在库活跃条目：{len(items)}</span>\n'
+            f'  <span class="health-pill">24h 临期：{expiring_24h_count}</span>\n'
             '  <span class="health-pill">模式：离线静态渲染</span>\n'
             "</div>"
         )
@@ -685,6 +739,7 @@ def generate_static_site(
         "generated_at": ts,
         "brief_count": len(brief_items),
         "total_active": len(items),
+        "expiring_24h_count": expiring_24h_count,
         "brief": [item.to_dict() for item in brief_items],
         "items": [item.to_dict() for item in items],
         "uncovered_sources": [

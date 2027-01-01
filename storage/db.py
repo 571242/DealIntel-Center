@@ -29,6 +29,13 @@ class StoredItem:
     last_seen: str
     expire_at: str
     status: str
+    value_score: int = 50
+    offer_type: str = "直接免费"
+    expiring_24h: bool = False
+    deadline_at: str | None = None
+    graded_at: str | None = None
+    grade_model: str | None = None
+    grade_source: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -47,6 +54,13 @@ class StoredItem:
             "last_seen": self.last_seen,
             "expire_at": self.expire_at,
             "status": self.status,
+            "value_score": self.value_score,
+            "offer_type": self.offer_type,
+            "expiring_24h": self.expiring_24h,
+            "deadline_at": self.deadline_at,
+            "graded_at": self.graded_at,
+            "grade_model": self.grade_model,
+            "grade_source": self.grade_source,
         }
 
 
@@ -98,6 +112,13 @@ class SQLiteStorage:
                     last_seen TEXT NOT NULL,
                     expire_at TEXT NOT NULL,
                     status TEXT NOT NULL CHECK(status IN ('active', 'expired', 'archived')),
+                    value_score INTEGER NOT NULL DEFAULT 50,
+                    offer_type TEXT NOT NULL DEFAULT '直接免费',
+                    expiring_24h INTEGER NOT NULL DEFAULT 0,
+                    deadline_at TEXT,
+                    graded_at TEXT,
+                    grade_model TEXT,
+                    grade_source TEXT,
                     UNIQUE(source, canonical_url)
                 );
 
@@ -132,6 +153,26 @@ class SQLiteStorage:
                 );
                 """
             )
+            self._migrate_schema(conn)
+
+    @staticmethod
+    def _migrate_schema(conn: sqlite3.Connection) -> None:
+        """Idempotently add M3 grading & expiry columns to existing SQLite databases."""
+        existing_cols = {
+            str(row["name"]) for row in conn.execute("PRAGMA table_info(items)").fetchall()
+        }
+        migrations: tuple[tuple[str, str], ...] = (
+            ("value_score", "INTEGER NOT NULL DEFAULT 50"),
+            ("offer_type", "TEXT NOT NULL DEFAULT '直接免费'"),
+            ("expiring_24h", "INTEGER NOT NULL DEFAULT 0"),
+            ("deadline_at", "TEXT"),
+            ("graded_at", "TEXT"),
+            ("grade_model", "TEXT"),
+            ("grade_source", "TEXT"),
+        )
+        for col_name, col_def in migrations:
+            if col_name not in existing_cols:
+                conn.execute(f"ALTER TABLE items ADD COLUMN {col_name} {col_def}")
 
     @staticmethod
     def _to_iso(dt: datetime) -> str:
@@ -157,7 +198,30 @@ class SQLiteStorage:
             last_seen=str(row["last_seen"]),
             expire_at=str(row["expire_at"]),
             status=str(row["status"]),
+            value_score=int(row["value_score"]),
+            offer_type=str(row["offer_type"]),
+            expiring_24h=bool(row["expiring_24h"]),
+            deadline_at=row["deadline_at"],
+            graded_at=row["graded_at"],
+            grade_model=row["grade_model"],
+            grade_source=row["grade_source"],
         )
+
+    def get_item_by_identity(
+        self,
+        *,
+        source: str,
+        canonical_url: str,
+    ) -> StoredItem | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT * FROM items
+                WHERE source = ? AND canonical_url = ?
+                """,
+                (source, canonical_url),
+            ).fetchone()
+        return self._row_to_item(row) if row is not None else None
 
     def upsert_item(
         self,
@@ -174,11 +238,20 @@ class SQLiteStorage:
         raw: dict[str, Any],
         now: datetime | None = None,
         expire_at: datetime | None = None,
+        value_score: int = 50,
+        offer_type: str = "直接免费",
+        expiring_24h: bool = False,
+        deadline_at: str | None = None,
+        graded_at: str | None = None,
+        grade_model: str | None = None,
+        grade_source: str | None = None,
     ) -> UpsertOutcome:
         now_dt = now or datetime.now(UTC)
         now_iso = self._to_iso(now_dt)
         expire_iso = self._to_iso(expire_at or (now_dt + timedelta(hours=self.default_ttl_hours)))
         raw_json = json.dumps(raw, ensure_ascii=False, sort_keys=True)
+        clamped_score = max(0, min(100, int(value_score)))
+        expiring_flag = 1 if expiring_24h else 0
 
         with self._connect() as conn:
             existing = conn.execute(
@@ -195,8 +268,13 @@ class SQLiteStorage:
                     INSERT INTO items (
                         source, canonical_url, url, title, category_hint,
                         channel, summary, credibility, published_at, raw_json,
-                        first_seen, last_seen, expire_at, status
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active')
+                        first_seen, last_seen, expire_at, status,
+                        value_score, offer_type, expiring_24h, deadline_at,
+                        graded_at, grade_model, grade_source
+                    ) VALUES (
+                        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active',
+                        ?, ?, ?, ?, ?, ?, ?
+                    )
                     """,
                     (
                         source,
@@ -212,6 +290,13 @@ class SQLiteStorage:
                         now_iso,
                         now_iso,
                         expire_iso,
+                        clamped_score,
+                        offer_type,
+                        expiring_flag,
+                        deadline_at,
+                        graded_at,
+                        grade_model,
+                        grade_source,
                     ),
                 )
                 item_id = int(cursor.lastrowid)
@@ -241,7 +326,14 @@ class SQLiteStorage:
                     raw_json = ?,
                     last_seen = ?,
                     expire_at = ?,
-                    status = 'active'
+                    status = 'active',
+                    value_score = ?,
+                    offer_type = ?,
+                    expiring_24h = ?,
+                    deadline_at = ?,
+                    graded_at = COALESCE(?, graded_at),
+                    grade_model = COALESCE(?, grade_model),
+                    grade_source = COALESCE(?, grade_source)
                 WHERE id = ?
                 """,
                 (
@@ -255,6 +347,13 @@ class SQLiteStorage:
                     raw_json,
                     now_iso,
                     expire_iso,
+                    clamped_score,
+                    offer_type,
+                    expiring_flag,
+                    deadline_at,
+                    graded_at,
+                    grade_model,
+                    grade_source,
                     item_id,
                 ),
             )

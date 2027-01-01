@@ -27,7 +27,16 @@ from collectors.rss import (
     parse_rss_feeds_env,
 )
 from pipeline.audit import RunAudit, write_audit_logs
-from pipeline.channels import build_plain_summary, determine_credibility, map_channel
+from pipeline.grader import (
+    DEFAULT_AI_BASE_URL,
+    DEFAULT_AI_MAX_ITEMS,
+    DEFAULT_AI_MODEL,
+    DEFAULT_AI_TIMEOUT,
+    GraderConfig,
+    ItemGrader,
+    compute_expire_at,
+    is_expiring_within_24h,
+)
 from pipeline.normalize import normalize_url
 from pipeline.site_generator import generate_static_site
 from storage.db import SQLiteStorage
@@ -49,6 +58,11 @@ class PipelineConfig:
     hotlist_sources_env: str | None = None
     hotlist_limit: int = DEFAULT_HOTLIST_LIMIT
     allow_localhost_urls: bool = False
+    ai_api_key: str | None = None
+    ai_base_url: str = DEFAULT_AI_BASE_URL
+    ai_model: str = DEFAULT_AI_MODEL
+    ai_timeout: float = DEFAULT_AI_TIMEOUT
+    ai_max_items: int = DEFAULT_AI_MAX_ITEMS
 
 
 def build_default_collectors(config: PipelineConfig) -> list[BaseCollector]:
@@ -176,11 +190,60 @@ def run_pipeline(
         normalized_batch.append((item, canonical))
 
     candidates = len(normalized_batch)
+    grader = ItemGrader(
+        GraderConfig(
+            api_key=config.ai_api_key,
+            base_url=config.ai_base_url,
+            model=config.ai_model,
+            timeout=config.ai_timeout,
+            max_items=config.ai_max_items,
+        )
+    )
+    ai_graded = 0
+    cache_reused = 0
+    fallback_graded = 0
 
     for item, canonical in normalized_batch:
-        channel = map_channel(item.category_hint)
-        credibility = determine_credibility(item)
-        summary = build_plain_summary(item, credibility)
+        existing = storage.get_item_by_identity(source=item.source, canonical_url=canonical)
+        if existing is not None and existing.graded_at is not None:
+            channel = existing.channel
+            credibility = existing.credibility
+            summary = existing.summary
+            value_score = existing.value_score
+            offer_type = existing.offer_type
+            deadline_at = existing.deadline_at
+            graded_at = existing.graded_at
+            grade_model = existing.grade_model
+            grade_source = existing.grade_source
+            expire_dt = compute_expire_at(run_dt, config.item_ttl_hours, deadline_at)
+            expiring_24h = is_expiring_within_24h(
+                run_dt,
+                expire_dt,
+                flagged_expiring_24h=existing.expiring_24h,
+            )
+            cache_reused += 1
+        else:
+            grade = grader.grade(item, now=run_dt)
+            channel = grade.channel
+            credibility = grade.credibility
+            summary = grade.summary
+            value_score = grade.value_score
+            offer_type = grade.offer_type
+            deadline_at = grade.deadline_at
+            graded_at = grade.graded_at
+            grade_model = grade.grade_model
+            grade_source = grade.grade_source
+            expire_dt = compute_expire_at(run_dt, config.item_ttl_hours, deadline_at)
+            expiring_24h = is_expiring_within_24h(
+                run_dt,
+                expire_dt,
+                flagged_expiring_24h=grade.expiring_24h,
+            )
+            if grade.grade_source == "ai":
+                ai_graded += 1
+            else:
+                fallback_graded += 1
+
         outcome = storage.upsert_item(
             source=item.source,
             canonical_url=canonical,
@@ -193,6 +256,14 @@ def run_pipeline(
             published_at=item.published_at,
             raw=item.raw,
             now=run_dt,
+            expire_at=expire_dt,
+            value_score=value_score,
+            offer_type=offer_type,
+            expiring_24h=expiring_24h,
+            deadline_at=deadline_at,
+            graded_at=graded_at,
+            grade_model=grade_model,
+            grade_source=grade_source,
         )
         if outcome.is_new:
             added += 1
@@ -203,6 +274,7 @@ def run_pipeline(
     expiry_outcome = storage.archive_expired_items(now=run_dt)
     active_items = storage.list_items(status="active")
     stored = len(active_items)
+    expiring_24h_count = sum(1 for item in active_items if item.expiring_24h)
 
     total_sources = len(collector_results)
     succeeded_sources = sum(1 for _, res in collector_results if res.ok)
@@ -236,6 +308,10 @@ def run_pipeline(
         added_by_source=added_by_source,
         archived_expired=expiry_outcome.archived_count,
         cached_sources=cached_sources,
+        ai_graded=ai_graded,
+        cache_reused=cache_reused,
+        fallback_graded=fallback_graded,
+        expiring_24h_count=expiring_24h_count,
         status=status,
     )
 

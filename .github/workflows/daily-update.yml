@@ -46,12 +46,17 @@ jobs:
           restore-keys: |
             dealintel-state-
 
-      - name: Run M2 collection pipeline and static site generator
+      - name: Run M3 collection, grading, and static site pipeline
         id: run_pipeline
         env:
           DEALINTEL_RSS_FEEDS: ${{ secrets.DEALINTEL_RSS_FEEDS }}
           DEALINTEL_HOTLIST_SOURCES: ${{ vars.DEALINTEL_HOTLIST_SOURCES }}
           DEALINTEL_HOTLIST_LIMIT: ${{ vars.DEALINTEL_HOTLIST_LIMIT }}
+          DEALINTEL_AI_API_KEY: ${{ secrets.DEALINTEL_AI_API_KEY }}
+          DEALINTEL_AI_BASE_URL: ${{ vars.DEALINTEL_AI_BASE_URL }}
+          DEALINTEL_AI_MODEL: ${{ vars.DEALINTEL_AI_MODEL }}
+          DEALINTEL_AI_TIMEOUT: ${{ vars.DEALINTEL_AI_TIMEOUT }}
+          DEALINTEL_AI_MAX_ITEMS: ${{ vars.DEALINTEL_AI_MAX_ITEMS }}
           DEALINTEL_DB_PATH: storage/dealintel.db
           DEALINTEL_SITE_DIR: site
           DEALINTEL_CACHE_DIR: storage/cache
