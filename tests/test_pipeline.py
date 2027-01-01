@@ -147,3 +147,117 @@ def test_run_pipeline_metrics_dedup_audit_and_partial_failure(tmp_path: Path) ->
 
     storage = SQLiteStorage(config.db_path)
     assert storage.count_items("active") == 1
+
+
+def test_run_audit_additive_m3_counters_and_blockword_tracking(tmp_path: Path) -> None:
+    from pipeline.audit import RunAudit
+
+    default_audit = RunAudit(
+        run_at="2026-12-30T00:30:00+00:00",
+        hits=0,
+        candidates=0,
+        stored=0,
+        duplicates=0,
+        filtered=0,
+        added=0,
+        total_sources=1,
+        succeeded_sources=1,
+        source_coverage=1.0,
+    )
+    default_dict = default_audit.to_dict()
+    for key in (
+        "hits",
+        "candidates",
+        "stored",
+        "duplicates",
+        "filtered",
+        "added",
+        "blockword_filtered",
+        "ai_graded",
+        "ai_cache_hits",
+        "cache_reused",
+        "fallback_graded",
+        "expiring_soon",
+        "expiring_24h_count",
+    ):
+        assert key in default_dict
+        assert default_dict[key] == 0
+
+    default_md = default_audit.to_markdown()
+    assert "| blockword_filtered | 0 |" in default_md
+    assert "| ai_graded | 0 |" in default_md
+    assert "| ai_cache_hits | 0 |" in default_md
+    assert "| expiring_soon | 0 |" in default_md
+
+    # Alias sync works in either direction.
+    alias_audit = RunAudit(
+        run_at="2026-12-30T00:30:00+00:00",
+        hits=5,
+        candidates=3,
+        stored=3,
+        duplicates=0,
+        filtered=2,
+        added=3,
+        total_sources=1,
+        succeeded_sources=1,
+        source_coverage=1.0,
+        blockword_filtered=1,
+        ai_graded=1,
+        ai_cache_hits=2,
+        expiring_soon=1,
+    )
+    assert alias_audit.cache_reused == 2
+    assert alias_audit.expiring_24h_count == 1
+
+    # End-to-end pipeline tracks blockword_filtered separately from URL-invalid filtered items.
+    items = [
+        Item(
+            title="Spammy crypto ad promo",
+            url="https://github.com/org/ad-item",
+            source="github_trending",
+            category_hint="开源项目",
+            published_at="2026-12-30T00:30:00+00:00",
+            raw={"description": "blocked by custom word"},
+        ),
+        Item(
+            title="Invalid placeholder",
+            url="https://example.com/fake",
+            source="github_trending",
+            category_hint="开源项目",
+            published_at="2026-12-30T00:30:00+00:00",
+            raw={"description": "blocked by url validator"},
+        ),
+        Item(
+            title="Valid Open Source Release",
+            url="https://github.com/org/valid-release",
+            source="github_trending",
+            category_hint="开源项目",
+            published_at="2026-12-30T00:30:00+00:00",
+            raw={"description": "Clean open source tool"},
+        ),
+    ]
+    config = PipelineConfig(
+        db_path=tmp_path / "storage" / "dealintel.db",
+        cache_dir=tmp_path / "storage" / "cache",
+        audit_dir=tmp_path / "storage" / "runs",
+        site_dir=tmp_path / "site",
+        blockwords_env="crypto ad",
+    )
+    audit = run_pipeline(
+        config,
+        collectors=[_StaticCollector("github_trending", items)],
+        now=datetime(2026, 12, 30, 0, 30, tzinfo=UTC),
+    )
+    assert audit.filtered == 2
+    assert audit.blockword_filtered == 1
+    assert audit.added == 1
+    assert audit.ai_cache_hits == 0
+
+    latest_json = json.loads((config.audit_dir / "latest-run.json").read_text(encoding="utf-8"))
+    assert latest_json["blockword_filtered"] == 1
+    assert latest_json["ai_cache_hits"] == 0
+    assert latest_json["expiring_soon"] == audit.expiring_24h_count
+
+    latest_md = (config.audit_dir / "latest-run.md").read_text(encoding="utf-8")
+    assert "| blockword_filtered | 1 |" in latest_md
+

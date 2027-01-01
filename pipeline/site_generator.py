@@ -13,6 +13,12 @@ from storage.db import StoredItem
 
 BRIEF_MIN_TARGET = 6
 BRIEF_MAX_ITEMS = 8
+BRIEF_MAX_PER_SOURCE = 2
+BRIEF_EXPIRING_24H_BOOST = 25
+BRIEF_CORROBORATION_BONUS_PER_SOURCE = 8
+BRIEF_CORROBORATION_MAX_EXTRA_SOURCES = 3
+_DEFAULT_LEGACY_SCORE = 50
+_DEFAULT_LEGACY_OFFER_TYPE = "直接免费"
 
 
 @dataclass(frozen=True, slots=True)
@@ -44,31 +50,99 @@ UNCOVERED_SOURCES: tuple[UncoveredSourceNotice, ...] = (
 )
 
 
-def _rank_key(item: StoredItem) -> tuple[int, int]:
-    return (0 if item.expiring_24h else 1, -item.value_score)
+def _item_sources(item: StoredItem) -> list[str]:
+    sources = [s for s in item.sources if s]
+    return sources if sources else [item.source]
 
 
-def select_brief_items(
+def _recency_timestamp(item: StoredItem) -> float:
+    raw_ts = item.published_at or item.first_seen or item.last_seen
+    if not raw_ts:
+        return 0.0
+    try:
+        dt = datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
+    except ValueError:
+        return 0.0
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    return dt.timestamp()
+
+
+def _has_value_score(item: StoredItem) -> bool:
+    if item.value_score is None:
+        return False
+    return (
+        item.graded_at is not None
+        or item.grade_source is not None
+        or item.value_score != _DEFAULT_LEGACY_SCORE
+    )
+
+
+def _has_offer_type(item: StoredItem) -> bool:
+    if not item.offer_type or not item.offer_type.strip():
+        return False
+    return (
+        item.graded_at is not None
+        or item.grade_source is not None
+        or item.offer_type != _DEFAULT_LEGACY_OFFER_TYPE
+        or item.value_score != _DEFAULT_LEGACY_SCORE
+    )
+
+
+def _has_m3_ranking_signal(item: StoredItem) -> bool:
+    return (
+        _has_value_score(item)
+        or item.expiring_24h
+        or len(_item_sources(item)) > 1
+    )
+
+
+def compute_brief_composite_score(item: StoredItem) -> int:
+    """Compute deterministic composite M3 priority score for brief ranking."""
+    base_score = (
+        max(0, min(100, int(item.value_score)))
+        if item.value_score is not None
+        else _DEFAULT_LEGACY_SCORE
+    )
+    expiry_boost = BRIEF_EXPIRING_24H_BOOST if item.expiring_24h else 0
+    extra_sources = max(0, len(_item_sources(item)) - 1)
+    corroboration_bonus = (
+        min(extra_sources, BRIEF_CORROBORATION_MAX_EXTRA_SOURCES)
+        * BRIEF_CORROBORATION_BONUS_PER_SOURCE
+    )
+    return base_score + expiry_boost + corroboration_bonus
+
+
+def _rank_key(item: StoredItem) -> tuple[int, int, int, int, float, int]:
+    return (
+        -compute_brief_composite_score(item),
+        0 if item.expiring_24h else 1,
+        -len(_item_sources(item)),
+        -(item.value_score if item.value_score is not None else 0),
+        -_recency_timestamp(item),
+        item.id,
+    )
+
+
+def _select_round_robin_by_recency(
     items: list[StoredItem],
-    max_items: int = BRIEF_MAX_ITEMS,
+    max_items: int,
 ) -> list[StoredItem]:
-    """Select up to 8 diverse, high-value items for the homepage brief without fabricating."""
-    ranked = sorted(items, key=_rank_key)
-    if len(ranked) <= max_items:
-        return ranked
+    recency_sorted = sorted(items, key=lambda item: (-_recency_timestamp(item), item.id))
+    if len(recency_sorted) <= max_items:
+        return recency_sorted
 
-    # Prefer source diversity in the brief so one feed does not crowd out others.
     selected: list[StoredItem] = []
     seen_ids: set[int] = set()
     by_source: dict[str, list[StoredItem]] = {}
-    for item in ranked:
+    for item in recency_sorted:
         by_source.setdefault(item.source, []).append(item)
 
     source_order = list(by_source.keys())
     idx = 0
     while len(selected) < max_items and source_order:
         progressed = False
-        for src in list(source_order):
+        for src in source_order:
             bucket = by_source[src]
             if idx < len(bucket):
                 candidate = bucket[idx]
@@ -85,6 +159,48 @@ def select_brief_items(
     return selected
 
 
+def select_brief_items(
+    items: list[StoredItem],
+    max_items: int = BRIEF_MAX_ITEMS,
+    max_per_source: int = BRIEF_MAX_PER_SOURCE,
+) -> list[StoredItem]:
+    """Select up to 8 diverse, high-value items for the homepage brief without fabricating."""
+    if not items or max_items <= 0:
+        return []
+
+    if not any(_has_m3_ranking_signal(item) for item in items):
+        return _select_round_robin_by_recency(items, max_items=max_items)
+
+    ranked = sorted(items, key=_rank_key)
+    if len(ranked) <= max_items:
+        return ranked
+
+    # Pass 1: select in composite M3 priority order while enforcing per-source diversity cap.
+    selected: list[StoredItem] = []
+    selected_ids: set[int] = set()
+    source_counts: dict[str, int] = {}
+    per_source_cap = max(1, max_per_source)
+    for item in ranked:
+        if source_counts.get(item.source, 0) < per_source_cap:
+            selected.append(item)
+            selected_ids.add(item.id)
+            source_counts[item.source] = source_counts.get(item.source, 0) + 1
+            if len(selected) >= max_items:
+                break
+
+    # Pass 2: if few distinct sources exist, backfill remaining slots without fabricating.
+    if len(selected) < max_items:
+        for item in ranked:
+            if item.id not in selected_ids:
+                selected.append(item)
+                selected_ids.add(item.id)
+                if len(selected) >= max_items:
+                    break
+        selected.sort(key=_rank_key)
+
+    return selected
+
+
 def _esc(value: str) -> str:
     return html.escape(value, quote=True)
 
@@ -95,15 +211,20 @@ def _badge_class(credibility: str) -> str:
     return "badge badge-ok"
 
 
-def _item_sources(item: StoredItem) -> list[str]:
-    sources = [s for s in item.sources if s]
-    return sources if sources else [item.source]
-
-
 def _render_brief_card(item: StoredItem) -> str:
     pub_label = item.published_at[:10] if item.published_at else item.first_seen[:10]
+    offer_badge = (
+        f'    <span class="badge badge-offer">{_esc(item.offer_type)}</span>\n'
+        if _has_offer_type(item)
+        else ""
+    )
+    score_badge = (
+        f'    <span class="badge badge-score">价值 {item.value_score}</span>\n'
+        if _has_value_score(item)
+        else ""
+    )
     urgent_badge = (
-        '\n    <span class="badge badge-urgent">24h 临期</span>' if item.expiring_24h else ""
+        '    <span class="badge badge-urgent">24h 临期</span>\n' if item.expiring_24h else ""
     )
     card_cls = "brief-card is-expiring" if item.expiring_24h else "brief-card"
     sources = _item_sources(item)
@@ -114,6 +235,7 @@ def _render_brief_card(item: StoredItem) -> str:
         else ""
     )
     source_class = "meta-source meta-source-merged" if len(sources) > 1 else "meta-source"
+    offer_attr = item.offer_type if _has_offer_type(item) else ""
 
     extra_links_html = ""
     if len(sources) > 1 and item.source_urls:
@@ -134,13 +256,13 @@ def _render_brief_card(item: StoredItem) -> str:
 
     return (
         f'<article class="{card_cls}" data-channel="{_esc(item.channel)}" '
-        f'data-source="{_esc(",".join(sources))}" data-offer-type="{_esc(item.offer_type)}" '
+        f'data-source="{_esc(",".join(sources))}" data-offer-type="{_esc(offer_attr)}" '
         f'data-expiring-24h="{str(item.expiring_24h).lower()}">\n'
         f'  <div class="card-meta">\n'
         f'    <span class="chip">{_esc(item.channel)}</span>\n'
-        f'    <span class="badge badge-offer">{_esc(item.offer_type)}</span>\n'
-        f'    <span class="badge badge-score">价值 {item.value_score}</span>'
-        f"{urgent_badge}\n"
+        f"{offer_badge}"
+        f"{score_badge}"
+        f"{urgent_badge}"
         f'    <span class="{_badge_class(item.credibility)}">{_esc(item.credibility)}</span>\n'
         f"{merged_badge}"
         f'    <span class="{source_class}">{_esc(source_label)}</span>\n'
@@ -161,26 +283,36 @@ def _render_brief_card(item: StoredItem) -> str:
 
 def _render_channel_item(item: StoredItem) -> str:
     pub_label = item.published_at[:10] if item.published_at else item.first_seen[:10]
-    urgent_badge = (
-        '<span class="badge badge-urgent">24h 临期</span>' if item.expiring_24h else ""
-    )
     sources = _item_sources(item)
     source_label = " + ".join(sources)
     merged_suffix = f"（{len(sources)} 源合并）" if len(sources) > 1 else ""
+    offer_attr = item.offer_type if _has_offer_type(item) else ""
+
+    badges: list[str] = []
+    if _has_offer_type(item):
+        badges.append(f'      <span class="badge badge-offer">{_esc(item.offer_type)}</span>')
+    if _has_value_score(item):
+        badges.append(f'      <span class="badge badge-score">价值 {item.value_score}</span>')
+    if item.expiring_24h:
+        badges.append('      <span class="badge badge-urgent">24h 临期</span>')
+    if len(sources) > 1:
+        badges.append(f'      <span class="badge badge-merged">{len(sources)} 源合并</span>')
+    badges.append(
+        f'      <span class="{_badge_class(item.credibility)}">{_esc(item.credibility)}</span>'
+    )
+    badges_html = "\n".join(badges)
+
     return (
         f'<li class="channel-item" data-title="{_esc(item.title.lower())}" '
         f'data-summary="{_esc(item.summary.lower())}" '
         f'data-source="{_esc(",".join(sources).lower())}" '
-        f'data-offer-type="{_esc(item.offer_type)}" '
+        f'data-offer-type="{_esc(offer_attr)}" '
         f'data-expiring-24h="{str(item.expiring_24h).lower()}">\n'
         f'  <div class="item-row">\n'
         f'    <a class="item-title" href="{_esc(item.url)}" target="_blank" '
         f'rel="noopener noreferrer">{_esc(item.title)}</a>\n'
         f'    <div class="item-badges">\n'
-        f'      <span class="badge badge-offer">{_esc(item.offer_type)}</span>\n'
-        f'      <span class="badge badge-score">价值 {item.value_score}</span>\n'
-        f"      {urgent_badge}\n"
-        f'      <span class="{_badge_class(item.credibility)}">{_esc(item.credibility)}</span>\n'
+        f"{badges_html}\n"
         f"    </div>\n"
         f"  </div>\n"
         f'  <p class="item-summary">{_esc(item.summary)}</p>\n'
@@ -678,7 +810,7 @@ def generate_static_site(
             )
         else:
             list_html = (
-                '<p class="empty-state">本轮 M2 采集源暂无该频道条目'
+                '<p class="empty-state">本轮 M3 采集与分级后暂无该频道条目'
                 "（更多定向源将在 M4 接入）。</p>"
             )
         channel_sections.append(
@@ -713,9 +845,10 @@ def generate_static_site(
             f'  <span class="health-pill">在库活跃：{audit.stored}</span>\n'
             f'  <span class="health-pill">去重：{audit.duplicates}</span>\n'
             f'  <span class="health-pill">过滤：{audit.filtered}</span>\n'
-            f'  <span class="health-pill">24h 临期：{audit.expiring_24h_count}</span>\n'
+            f'  <span class="health-pill">屏蔽词：{audit.blockword_filtered}</span>\n'
+            f'  <span class="health-pill">24h 临期：{audit.expiring_soon}</span>\n'
             f'  <span class="health-pill">分级：AI {audit.ai_graded} / '
-            f"复用 {audit.cache_reused} / 规则 {audit.fallback_graded}</span>\n"
+            f"缓存 {audit.ai_cache_hits} / 规则 {audit.fallback_graded}</span>\n"
             f"  {failed_pill}\n"
             "</div>"
         )
@@ -751,7 +884,7 @@ def generate_static_site(
     <section aria-labelledby="brief-heading">
       <div class="section-head">
         <h2 id="brief-heading">今日精选简报（{len(brief_items)} 条，目标 6–8 条）</h2>
-        <span class="section-note">人话摘要 · 来源直达 · 可信度标签</span>
+        <span class="section-note">复合评分排序 · 价值分/临期/多源徽章 · 来源直达</span>
       </div>
       <div class="brief-grid">
         {brief_html}
@@ -776,9 +909,9 @@ def generate_static_site(
     <section class="uncovered-box" aria-labelledby="uncovered-heading">
       <h2 id="uncovered-heading">未覆盖源说明（诚实标注）</h2>
       <p class="section-note">
-        当前为 M2 热榜层阶段（已默认接入 GitHub Trending、RSS/Atom 与 Hacker News / V2EX /
-        掘金 / 少数派 / 百度热搜 / 今日头条 / B站 7 个公开热榜平台），
-        以下来源尚未默认覆盖，不伪造数据：
+        当前为 M3 处理层阶段（在 M2 热榜层已默认接入的 GitHub Trending、RSS/Atom 与
+        Hacker News / V2EX / 掘金 / 少数派 / 百度热搜 / 今日头条 / B站 7 个公开热榜平台基础上，
+        新增跨源去重、屏蔽词初筛与 AI/规则价值分级），以下来源尚未默认覆盖，不伪造数据：
       </p>
       <ul class="uncovered-list">
         {uncovered_html}
@@ -786,7 +919,7 @@ def generate_static_site(
     </section>
 
     <footer class="site-footer">
-      <span>DealIntel Center · M2 静态情报站（纯 HTML/CSS/JS）</span>
+      <span>DealIntel Center · M3 静态情报站（纯 HTML/CSS/JS）</span>
       <span><a href="audit.json">运行审计 JSON</a> · <a href="data.json">条目数据 JSON</a></span>
     </footer>
   </main>
@@ -806,7 +939,14 @@ def generate_static_site(
         "brief_count": len(brief_items),
         "total_active": len(items),
         "expiring_24h_count": expiring_24h_count,
-        "brief": [item.to_dict() for item in brief_items],
+        "expiring_soon": expiring_24h_count,
+        "brief": [
+            {
+                **item.to_dict(),
+                "composite_score": compute_brief_composite_score(item),
+            }
+            for item in brief_items
+        ],
         "items": [item.to_dict() for item in items],
         "uncovered_sources": [
             {"name": n.name, "milestone": n.milestone, "reason": n.reason}

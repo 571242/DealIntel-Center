@@ -55,7 +55,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="dealintel",
         description=(
-            "DealIntel Center M2 CLI: collect, store, archive, audit, and render static site."
+            "DealIntel Center M3 CLI: collect, dedupe, grade, store, audit, and render static site."
         ),
     )
     sub = parser.add_subparsers(dest="command", required=True)

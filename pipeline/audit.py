@@ -28,11 +28,25 @@ class RunAudit:
     source_effective_ttls: dict[str, int] = field(default_factory=dict)
     degraded_sources: list[str] = field(default_factory=list)
     degraded_source_reasons: dict[str, str] = field(default_factory=dict)
+    blockword_filtered: int = 0
     ai_graded: int = 0
+    ai_cache_hits: int = 0
     cache_reused: int = 0
     fallback_graded: int = 0
+    expiring_soon: int = 0
     expiring_24h_count: int = 0
     status: str = "ok"
+
+    def __post_init__(self) -> None:
+        if self.ai_cache_hits == 0 and self.cache_reused > 0:
+            self.ai_cache_hits = self.cache_reused
+        elif self.cache_reused == 0 and self.ai_cache_hits > 0:
+            self.cache_reused = self.ai_cache_hits
+
+        if self.expiring_soon == 0 and self.expiring_24h_count > 0:
+            self.expiring_soon = self.expiring_24h_count
+        elif self.expiring_24h_count == 0 and self.expiring_soon > 0:
+            self.expiring_24h_count = self.expiring_soon
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -43,11 +57,14 @@ class RunAudit:
             "stored": self.stored,
             "duplicates": self.duplicates,
             "filtered": self.filtered,
+            "blockword_filtered": self.blockword_filtered,
             "added": self.added,
             "archived_expired": self.archived_expired,
             "ai_graded": self.ai_graded,
+            "ai_cache_hits": self.ai_cache_hits,
             "cache_reused": self.cache_reused,
             "fallback_graded": self.fallback_graded,
+            "expiring_soon": self.expiring_soon,
             "expiring_24h_count": self.expiring_24h_count,
             "total_sources": self.total_sources,
             "succeeded_sources": self.succeeded_sources,
@@ -86,10 +103,13 @@ class RunAudit:
             f"| stored | {self.stored} |",
             f"| duplicates | {self.duplicates} |",
             f"| filtered | {self.filtered} |",
+            f"| blockword_filtered | {self.blockword_filtered} |",
             f"| added | {self.added} |",
             f"| ai_graded | {self.ai_graded} |",
+            f"| ai_cache_hits | {self.ai_cache_hits} |",
             f"| cache_reused | {self.cache_reused} |",
             f"| fallback_graded | {self.fallback_graded} |",
+            f"| expiring_soon | {self.expiring_soon} |",
             f"| expiring_24h_count | {self.expiring_24h_count} |",
             "",
             "## Added By Source",
