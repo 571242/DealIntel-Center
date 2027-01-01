@@ -1,6 +1,12 @@
 from __future__ import annotations
 
+import hashlib
+import re
+import unicodedata
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
+
+TITLE_FINGERPRINT_HEX_LENGTH = 16
+_WHITESPACE_RE = re.compile(r"\s+")
 
 TRACKING_QUERY_PREFIXES = ("utm_",)
 TRACKING_QUERY_KEYS = {
@@ -57,3 +63,20 @@ def normalize_url(url: str, *, allow_localhost: bool = False) -> str | None:
     query = urlencode(filtered_params, doseq=True)
 
     return urlunparse((scheme, netloc, path, "", query, ""))
+
+
+def normalize_title(title: str) -> str:
+    """Normalize a title via NFKC, case-folding, and punctuation/whitespace collapsing."""
+    if not title:
+        return ""
+    folded = unicodedata.normalize("NFKC", title).casefold()
+    cleaned_chars = [ch if ch.isalnum() else " " for ch in folded]
+    return _WHITESPACE_RE.sub(" ", "".join(cleaned_chars)).strip()
+
+
+def title_fingerprint(title: str) -> str:
+    """Compute a deterministic hash prefix for exact normalized title identity matching."""
+    normalized = normalize_title(title)
+    if not normalized:
+        return ""
+    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:TITLE_FINGERPRINT_HEX_LENGTH]

@@ -57,6 +57,8 @@ jobs:
           DEALINTEL_AI_MODEL: ${{ vars.DEALINTEL_AI_MODEL }}
           DEALINTEL_AI_TIMEOUT: ${{ vars.DEALINTEL_AI_TIMEOUT }}
           DEALINTEL_AI_MAX_ITEMS: ${{ vars.DEALINTEL_AI_MAX_ITEMS }}
+          DEALINTEL_BLOCKWORDS: ${{ vars.DEALINTEL_BLOCKWORDS }}
+          DEALINTEL_BLOCKWORDS_FILE: ${{ vars.DEALINTEL_BLOCKWORDS_FILE }}
           DEALINTEL_DB_PATH: storage/dealintel.db
           DEALINTEL_SITE_DIR: site
           DEALINTEL_CACHE_DIR: storage/cache

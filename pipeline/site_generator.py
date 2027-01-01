@@ -95,15 +95,46 @@ def _badge_class(credibility: str) -> str:
     return "badge badge-ok"
 
 
+def _item_sources(item: StoredItem) -> list[str]:
+    sources = [s for s in item.sources if s]
+    return sources if sources else [item.source]
+
+
 def _render_brief_card(item: StoredItem) -> str:
     pub_label = item.published_at[:10] if item.published_at else item.first_seen[:10]
     urgent_badge = (
         '\n    <span class="badge badge-urgent">24h 临期</span>' if item.expiring_24h else ""
     )
     card_cls = "brief-card is-expiring" if item.expiring_24h else "brief-card"
+    sources = _item_sources(item)
+    source_label = " + ".join(sources)
+    merged_badge = (
+        f'    <span class="badge badge-merged">{len(sources)} 源合并</span>\n'
+        if len(sources) > 1
+        else ""
+    )
+    source_class = "meta-source meta-source-merged" if len(sources) > 1 else "meta-source"
+
+    extra_links_html = ""
+    if len(sources) > 1 and item.source_urls:
+        extra_links: list[str] = []
+        seen_urls = {item.url}
+        for src in sources:
+            src_url = item.source_urls.get(src)
+            if src_url and src_url not in seen_urls:
+                seen_urls.add(src_url)
+                extra_links.append(
+                    f'<a class="alt-source-link" href="{_esc(src_url)}" target="_blank" '
+                    f'rel="noopener noreferrer">{_esc(src)}</a>'
+                )
+        if extra_links:
+            extra_links_html = (
+                f'    <span class="alt-source-links">更多来源：{" · ".join(extra_links)}</span>\n'
+            )
+
     return (
         f'<article class="{card_cls}" data-channel="{_esc(item.channel)}" '
-        f'data-source="{_esc(item.source)}" data-offer-type="{_esc(item.offer_type)}" '
+        f'data-source="{_esc(",".join(sources))}" data-offer-type="{_esc(item.offer_type)}" '
         f'data-expiring-24h="{str(item.expiring_24h).lower()}">\n'
         f'  <div class="card-meta">\n'
         f'    <span class="chip">{_esc(item.channel)}</span>\n'
@@ -111,7 +142,8 @@ def _render_brief_card(item: StoredItem) -> str:
         f'    <span class="badge badge-score">价值 {item.value_score}</span>'
         f"{urgent_badge}\n"
         f'    <span class="{_badge_class(item.credibility)}">{_esc(item.credibility)}</span>\n'
-        f'    <span class="meta-source">{_esc(item.source)}</span>\n'
+        f"{merged_badge}"
+        f'    <span class="{source_class}">{_esc(source_label)}</span>\n'
         f'    <time datetime="{_esc(item.published_at or item.first_seen)}">'
         f"{_esc(pub_label)}</time>\n"
         f"  </div>\n"
@@ -121,6 +153,7 @@ def _render_brief_card(item: StoredItem) -> str:
         f'  <div class="card-footer">\n'
         f'    <a class="source-link" href="{_esc(item.url)}" target="_blank" '
         f'rel="noopener noreferrer">查看原链接 &rarr;</a>\n'
+        f"{extra_links_html}"
         f"  </div>\n"
         f"</article>"
     )
@@ -131,9 +164,13 @@ def _render_channel_item(item: StoredItem) -> str:
     urgent_badge = (
         '<span class="badge badge-urgent">24h 临期</span>' if item.expiring_24h else ""
     )
+    sources = _item_sources(item)
+    source_label = " + ".join(sources)
+    merged_suffix = f"（{len(sources)} 源合并）" if len(sources) > 1 else ""
     return (
         f'<li class="channel-item" data-title="{_esc(item.title.lower())}" '
         f'data-summary="{_esc(item.summary.lower())}" '
+        f'data-source="{_esc(",".join(sources).lower())}" '
         f'data-offer-type="{_esc(item.offer_type)}" '
         f'data-expiring-24h="{str(item.expiring_24h).lower()}">\n'
         f'  <div class="item-row">\n'
@@ -147,7 +184,8 @@ def _render_channel_item(item: StoredItem) -> str:
         f"    </div>\n"
         f"  </div>\n"
         f'  <p class="item-summary">{_esc(item.summary)}</p>\n'
-        f'  <div class="item-meta">来源：{_esc(item.source)} · 日期：{_esc(pub_label)}</div>\n'
+        f'  <div class="item-meta">来源：{_esc(source_label)}{merged_suffix} · '
+        f"日期：{_esc(pub_label)}</div>\n"
         f"</li>"
     )
 
@@ -345,6 +383,15 @@ section {
   gap: 4px;
 }
 
+.badge-merged {
+  background: #ede9fe;
+  color: #5b21b6;
+}
+
+.meta-source-merged {
+  font-weight: 600;
+  color: var(--text);
+}
 .brief-card h3 {
   margin: 0;
   font-size: 1rem;
@@ -375,6 +422,25 @@ section {
 .card-footer {
   margin-top: auto;
   padding-top: 6px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.alt-source-links {
+  font-size: 0.78rem;
+  color: var(--text-muted);
+}
+
+.alt-source-link {
+  color: var(--accent);
+  text-decoration: none;
+}
+
+.alt-source-link:hover {
+  text-decoration: underline;
 }
 
 .source-link {

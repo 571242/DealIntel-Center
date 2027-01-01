@@ -2,12 +2,58 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from dataclasses import dataclass
+from collections.abc import Sequence
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from pipeline.normalize import title_fingerprint as compute_title_fingerprint
+
 VALID_STATUSES = ("active", "expired", "archived")
+
+
+def _merge_source_list(existing: Sequence[str], incoming: Sequence[str]) -> list[str]:
+    merged: list[str] = []
+    seen: set[str] = set()
+    for src in (*existing, *incoming):
+        cleaned = src.strip()
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            merged.append(cleaned)
+    return merged
+
+
+def _parse_sources_json(raw_value: str | None, fallback_source: str) -> list[str]:
+    parsed: list[str] = []
+    if raw_value:
+        try:
+            loaded = json.loads(raw_value)
+            if isinstance(loaded, list):
+                parsed = [str(s) for s in loaded if isinstance(s, str) and s.strip()]
+        except json.JSONDecodeError:
+            parsed = []
+    return _merge_source_list(parsed, [fallback_source] if fallback_source else [])
+
+
+def _parse_source_urls_json(
+    raw_value: str | None,
+    fallback_source: str,
+    fallback_url: str,
+) -> dict[str, str]:
+    parsed: dict[str, str] = {}
+    if raw_value:
+        try:
+            loaded = json.loads(raw_value)
+            if isinstance(loaded, dict):
+                for k, v in loaded.items():
+                    if isinstance(k, str) and isinstance(v, str) and k.strip() and v.strip():
+                        parsed[k.strip()] = v.strip()
+        except json.JSONDecodeError:
+            parsed = {}
+    if fallback_source and fallback_url and fallback_source not in parsed:
+        parsed[fallback_source] = fallback_url
+    return parsed
 
 
 @dataclass(slots=True)
@@ -36,6 +82,15 @@ class StoredItem:
     graded_at: str | None = None
     grade_model: str | None = None
     grade_source: str | None = None
+    title_fingerprint: str = ""
+    sources: list[str] = field(default_factory=list)
+    source_urls: dict[str, str] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if not self.sources and self.source:
+            self.sources = [self.source]
+        if not self.source_urls and self.source and self.url:
+            self.source_urls = {self.source: self.url}
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -61,6 +116,9 @@ class StoredItem:
             "graded_at": self.graded_at,
             "grade_model": self.grade_model,
             "grade_source": self.grade_source,
+            "title_fingerprint": self.title_fingerprint,
+            "sources": list(self.sources),
+            "source_urls": dict(self.source_urls),
         }
 
 
@@ -119,6 +177,9 @@ class SQLiteStorage:
                     graded_at TEXT,
                     grade_model TEXT,
                     grade_source TEXT,
+                    title_fingerprint TEXT NOT NULL DEFAULT '',
+                    sources_json TEXT NOT NULL DEFAULT '[]',
+                    source_urls_json TEXT NOT NULL DEFAULT '{}',
                     UNIQUE(source, canonical_url)
                 );
 
@@ -154,12 +215,14 @@ class SQLiteStorage:
                 """
             )
             self._migrate_schema(conn)
+            self._backfill_identity_columns(conn)
 
     @staticmethod
     def _migrate_schema(conn: sqlite3.Connection) -> None:
-        """Idempotently add M3 grading & expiry columns to existing SQLite databases."""
-        existing_cols = {
-            str(row["name"]) for row in conn.execute("PRAGMA table_info(items)").fetchall()
+        """Idempotently add M3 grading, expiry, and identity columns without rebuilding items."""
+        existing_columns = {
+            str(row["name"])
+            for row in conn.execute("PRAGMA table_info(items)").fetchall()
         }
         migrations: tuple[tuple[str, str], ...] = (
             ("value_score", "INTEGER NOT NULL DEFAULT 50"),
@@ -169,10 +232,68 @@ class SQLiteStorage:
             ("graded_at", "TEXT"),
             ("grade_model", "TEXT"),
             ("grade_source", "TEXT"),
+            ("title_fingerprint", "TEXT NOT NULL DEFAULT ''"),
+            ("sources_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("source_urls_json", "TEXT NOT NULL DEFAULT '{}'"),
         )
         for col_name, col_def in migrations:
-            if col_name not in existing_cols:
+            if col_name not in existing_columns:
                 conn.execute(f"ALTER TABLE items ADD COLUMN {col_name} {col_def}")
+
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_items_canonical_url ON items(canonical_url)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_items_title_fingerprint ON items(title_fingerprint)"
+        )
+
+    @staticmethod
+    def _backfill_identity_columns(conn: sqlite3.Connection) -> None:
+        """Backfill legacy M2 rows without altering item_lifecycle_events."""
+        rows = conn.execute(
+            """
+            SELECT id, source, url, title, title_fingerprint, sources_json, source_urls_json
+            FROM items
+            WHERE title_fingerprint = ''
+               OR sources_json IN ('', '[]')
+               OR source_urls_json IN ('', '{}')
+            """
+        ).fetchall()
+        for row in rows:
+            item_id = int(row["id"])
+            source = str(row["source"])
+            url = str(row["url"])
+            title = str(row["title"])
+            current_fp = str(row["title_fingerprint"] or "")
+            current_sources = str(row["sources_json"] or "")
+            current_urls = str(row["source_urls_json"] or "")
+
+            new_fp = current_fp or compute_title_fingerprint(title)
+            new_sources = json.dumps(
+                _parse_sources_json(current_sources, source),
+                ensure_ascii=False,
+            )
+            new_urls = json.dumps(
+                _parse_source_urls_json(current_urls, source, url),
+                ensure_ascii=False,
+                sort_keys=True,
+            )
+
+            if (
+                new_fp != current_fp
+                or new_sources != current_sources
+                or new_urls != current_urls
+            ):
+                conn.execute(
+                    """
+                    UPDATE items
+                    SET title_fingerprint = ?,
+                        sources_json = ?,
+                        source_urls_json = ?
+                    WHERE id = ?
+                    """,
+                    (new_fp, new_sources, new_urls, item_id),
+                )
 
     @staticmethod
     def _to_iso(dt: datetime) -> str:
@@ -182,11 +303,17 @@ class SQLiteStorage:
 
     @staticmethod
     def _row_to_item(row: sqlite3.Row) -> StoredItem:
+        source = str(row["source"])
+        url = str(row["url"])
+        keys = set(row.keys())
+        fp = str(row["title_fingerprint"]) if "title_fingerprint" in keys else ""
+        sources_raw = row["sources_json"] if "sources_json" in keys else None
+        source_urls_raw = row["source_urls_json"] if "source_urls_json" in keys else None
         return StoredItem(
             id=int(row["id"]),
-            source=str(row["source"]),
+            source=source,
             canonical_url=str(row["canonical_url"]),
-            url=str(row["url"]),
+            url=url,
             title=str(row["title"]),
             category_hint=str(row["category_hint"]),
             channel=str(row["channel"]),
@@ -205,22 +332,38 @@ class SQLiteStorage:
             graded_at=row["graded_at"],
             grade_model=row["grade_model"],
             grade_source=row["grade_source"],
+            title_fingerprint=fp,
+            sources=_parse_sources_json(sources_raw, source),
+            source_urls=_parse_source_urls_json(source_urls_raw, source, url),
         )
 
     def get_item_by_identity(
         self,
         *,
-        source: str,
+        source: str | None = None,
         canonical_url: str,
+        title_fingerprint: str | None = None,
     ) -> StoredItem | None:
         with self._connect() as conn:
             row = conn.execute(
                 """
                 SELECT * FROM items
-                WHERE source = ? AND canonical_url = ?
+                WHERE canonical_url = ?
+                ORDER BY CASE WHEN status = 'active' THEN 0 ELSE 1 END, id ASC
+                LIMIT 1
                 """,
-                (source, canonical_url),
+                (canonical_url,),
             ).fetchone()
+            if row is None and title_fingerprint:
+                row = conn.execute(
+                    """
+                    SELECT * FROM items
+                    WHERE title_fingerprint = ?
+                    ORDER BY CASE WHEN status = 'active' THEN 0 ELSE 1 END, id ASC
+                    LIMIT 1
+                    """,
+                    (title_fingerprint,),
+                ).fetchone()
         return self._row_to_item(row) if row is not None else None
 
     def upsert_item(
@@ -245,6 +388,9 @@ class SQLiteStorage:
         graded_at: str | None = None,
         grade_model: str | None = None,
         grade_source: str | None = None,
+        title_fingerprint: str | None = None,
+        sources: Sequence[str] | None = None,
+        source_urls: dict[str, str] | None = None,
     ) -> UpsertOutcome:
         now_dt = now or datetime.now(UTC)
         now_iso = self._to_iso(now_dt)
@@ -252,17 +398,50 @@ class SQLiteStorage:
         raw_json = json.dumps(raw, ensure_ascii=False, sort_keys=True)
         clamped_score = max(0, min(100, int(value_score)))
         expiring_flag = 1 if expiring_24h else 0
+        fp = (
+            title_fingerprint
+            if title_fingerprint is not None
+            else compute_title_fingerprint(title)
+        )
+        incoming_sources = _merge_source_list([source], sources or ())
+        incoming_source_urls: dict[str, str] = {source: url}
+        if source_urls:
+            for src_key, src_url in source_urls.items():
+                if src_key and src_url:
+                    incoming_source_urls[src_key] = src_url
 
         with self._connect() as conn:
             existing = conn.execute(
                 """
-                SELECT id, status FROM items
-                WHERE source = ? AND canonical_url = ?
+                SELECT id, source, url, title_fingerprint, sources_json, source_urls_json, status
+                FROM items
+                WHERE canonical_url = ?
+                ORDER BY CASE WHEN status = 'active' THEN 0 ELSE 1 END, id ASC
+                LIMIT 1
                 """,
-                (source, canonical_url),
+                (canonical_url,),
             ).fetchone()
 
+            if existing is None and fp:
+                existing = conn.execute(
+                    """
+                    SELECT id, source, url, title_fingerprint, sources_json, source_urls_json,
+                           status
+                    FROM items
+                    WHERE title_fingerprint = ?
+                    ORDER BY CASE WHEN status = 'active' THEN 0 ELSE 1 END, id ASC
+                    LIMIT 1
+                    """,
+                    (fp,),
+                ).fetchone()
+
             if existing is None:
+                sources_json = json.dumps(incoming_sources, ensure_ascii=False)
+                source_urls_json = json.dumps(
+                    incoming_source_urls,
+                    ensure_ascii=False,
+                    sort_keys=True,
+                )
                 cursor = conn.execute(
                     """
                     INSERT INTO items (
@@ -270,10 +449,12 @@ class SQLiteStorage:
                         channel, summary, credibility, published_at, raw_json,
                         first_seen, last_seen, expire_at, status,
                         value_score, offer_type, expiring_24h, deadline_at,
-                        graded_at, grade_model, grade_source
+                        graded_at, grade_model, grade_source,
+                        title_fingerprint, sources_json, source_urls_json
                     ) VALUES (
                         ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active',
-                        ?, ?, ?, ?, ?, ?, ?
+                        ?, ?, ?, ?, ?, ?, ?,
+                        ?, ?, ?
                     )
                     """,
                     (
@@ -297,6 +478,9 @@ class SQLiteStorage:
                         graded_at,
                         grade_model,
                         grade_source,
+                        fp,
+                        sources_json,
+                        source_urls_json,
                     ),
                 )
                 item_id = int(cursor.lastrowid)
@@ -311,52 +495,118 @@ class SQLiteStorage:
                 return UpsertOutcome(item_id=item_id, is_new=True, reactivated=False)
 
             item_id = int(existing["id"])
+            existing_source = str(existing["source"])
+            existing_url = str(existing["url"])
+            existing_fp = str(existing["title_fingerprint"] or "")
             prev_status = str(existing["status"])
             reactivated = prev_status != "active"
-            conn.execute(
-                """
-                UPDATE items
-                SET url = ?,
-                    title = ?,
-                    category_hint = ?,
-                    channel = ?,
-                    summary = ?,
-                    credibility = ?,
-                    published_at = COALESCE(?, published_at),
-                    raw_json = ?,
-                    last_seen = ?,
-                    expire_at = ?,
-                    status = 'active',
-                    value_score = ?,
-                    offer_type = ?,
-                    expiring_24h = ?,
-                    deadline_at = ?,
-                    graded_at = COALESCE(?, graded_at),
-                    grade_model = COALESCE(?, grade_model),
-                    grade_source = COALESCE(?, grade_source)
-                WHERE id = ?
-                """,
-                (
-                    url,
-                    title,
-                    category_hint,
-                    channel,
-                    summary,
-                    credibility,
-                    published_at,
-                    raw_json,
-                    now_iso,
-                    expire_iso,
-                    clamped_score,
-                    offer_type,
-                    expiring_flag,
-                    deadline_at,
-                    graded_at,
-                    grade_model,
-                    grade_source,
-                    item_id,
-                ),
+            merged_sources = _merge_source_list(
+                _parse_sources_json(existing["sources_json"], existing_source),
+                incoming_sources,
             )
+            merged_source_urls = _parse_source_urls_json(
+                existing["source_urls_json"],
+                existing_source,
+                existing_url,
+            )
+            for src_key, src_url in incoming_source_urls.items():
+                if src_key not in merged_source_urls or src_key == source:
+                    merged_source_urls[src_key] = src_url
+
+            sources_json = json.dumps(merged_sources, ensure_ascii=False)
+            source_urls_json = json.dumps(
+                merged_source_urls,
+                ensure_ascii=False,
+                sort_keys=True,
+            )
+
+            if source == existing_source:
+                updated_fp = fp or existing_fp
+                conn.execute(
+                    """
+                    UPDATE items
+                    SET url = ?,
+                        title = ?,
+                        category_hint = ?,
+                        channel = ?,
+                        summary = ?,
+                        credibility = ?,
+                        published_at = COALESCE(?, published_at),
+                        raw_json = ?,
+                        last_seen = ?,
+                        expire_at = ?,
+                        status = 'active',
+                        value_score = ?,
+                        offer_type = ?,
+                        expiring_24h = ?,
+                        deadline_at = ?,
+                        graded_at = COALESCE(?, graded_at),
+                        grade_model = COALESCE(?, grade_model),
+                        grade_source = COALESCE(?, grade_source),
+                        title_fingerprint = ?,
+                        sources_json = ?,
+                        source_urls_json = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        url,
+                        title,
+                        category_hint,
+                        channel,
+                        summary,
+                        credibility,
+                        published_at,
+                        raw_json,
+                        now_iso,
+                        expire_iso,
+                        clamped_score,
+                        offer_type,
+                        expiring_flag,
+                        deadline_at,
+                        graded_at,
+                        grade_model,
+                        grade_source,
+                        updated_fp,
+                        sources_json,
+                        source_urls_json,
+                        item_id,
+                    ),
+                )
+            else:
+                updated_fp = existing_fp or fp
+                conn.execute(
+                    """
+                    UPDATE items
+                    SET published_at = COALESCE(published_at, ?),
+                        last_seen = ?,
+                        expire_at = ?,
+                        status = 'active',
+                        expiring_24h = ?,
+                        deadline_at = COALESCE(deadline_at, ?),
+                        graded_at = COALESCE(graded_at, ?),
+                        grade_model = COALESCE(grade_model, ?),
+                        grade_source = COALESCE(grade_source, ?),
+                        title_fingerprint = ?,
+                        sources_json = ?,
+                        source_urls_json = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        published_at,
+                        now_iso,
+                        expire_iso,
+                        expiring_flag,
+                        deadline_at,
+                        graded_at,
+                        grade_model,
+                        grade_source,
+                        updated_fp,
+                        sources_json,
+                        source_urls_json,
+                        item_id,
+                    ),
+                )
+
             if reactivated:
                 conn.execute(
                     """
