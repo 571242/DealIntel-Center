@@ -31,6 +31,27 @@ DEFAULT_AI_MODEL = "gpt-4o-mini"
 DEFAULT_AI_TIMEOUT = 20.0
 DEFAULT_AI_MAX_ITEMS = 30
 
+SCORING_PROFILE_FRESH_NEWS_FIRST = "fresh_news_first"
+SCORING_PROFILE_LEGACY_DEAL_FIRST = "legacy_deal_first"
+DEFAULT_SCORING_PROFILE = SCORING_PROFILE_FRESH_NEWS_FIRST
+VALID_SCORING_PROFILES: tuple[str, ...] = (
+    SCORING_PROFILE_FRESH_NEWS_FIRST,
+    SCORING_PROFILE_LEGACY_DEAL_FIRST,
+)
+
+NEWS_CHANNELS: tuple[str, ...] = (
+    "AI·科技情报",
+    "开源项目",
+    "模型动态",
+)
+DEAL_CHANNELS: tuple[str, ...] = (
+    "真免费羊毛",
+    "付费优惠",
+    "游戏限免",
+)
+
+DEAL_DISCUSSION_COMMENT_THRESHOLD = 50
+
 _VALID_CREDIBILITIES: tuple[str, ...] = (CREDIBILITY_VERIFIED, CREDIBILITY_UNVERIFIED)
 _DEADLINE_RAW_KEYS: tuple[str, ...] = (
     "deadline_at",
@@ -207,6 +228,138 @@ _OSS_CUES: tuple[str, ...] = (
     "github.com/",
     "开源",
 )
+_STRONG_DEAL_DISCUSSION_CUES: tuple[str, ...] = (
+    "值得买吗",
+    "值不值得买",
+    "值得入吗",
+    "拼车",
+    "求拼",
+    "合租",
+    "有羊毛吗",
+    "求优惠",
+    "求折扣",
+    "还能领吗",
+    "怎么领",
+    "有人买过吗",
+    "晒单",
+    "优惠讨论",
+    "羊毛讨论",
+    "should i buy",
+    "worth buying",
+    "any deals",
+    "deal chatter",
+    "coupon request",
+    "deal discussion",
+)
+_GENERAL_DISCUSSION_CUES: tuple[str, ...] = (
+    "求助",
+    "求推荐",
+    "问一下",
+    "请问",
+    "值不值得",
+    "好用吗",
+    "靠谱吗",
+    "踩坑",
+    "避坑",
+    "大家怎么看",
+    "讨论",
+    "吐槽",
+    "翻车",
+    "还有吗",
+    "求邀请",
+    "闲聊",
+    "worth it",
+    "is this worth",
+    "anyone tried",
+    "looking for",
+    "recommendations",
+    "discussion",
+    "megathread",
+    "thoughts on",
+    "what do you think",
+    "question:",
+    "ask:",
+)
+_DEAL_CONTEXT_CUES: tuple[str, ...] = (
+    "羊毛",
+    "优惠",
+    "折扣",
+    "免费",
+    "白嫖",
+    "限免",
+    "特价",
+    "史低",
+    "会员",
+    "续费",
+    "deal",
+    "deals",
+    "promo",
+    "coupon",
+    "discount",
+    "sale",
+    "freebie",
+    "subscription",
+)
+_DISCUSSION_THREAD_TYPES: tuple[str, ...] = (
+    "discussion",
+    "question",
+    "chatter",
+    "thread",
+    "ask",
+)
+
+
+def normalize_scoring_profile(profile: str | None) -> str:
+    """Validate and normalize a scoring profile name."""
+    if profile is None:
+        return DEFAULT_SCORING_PROFILE
+    cleaned = profile.strip().lower()
+    if not cleaned:
+        return DEFAULT_SCORING_PROFILE
+    if cleaned not in VALID_SCORING_PROFILES:
+        allowed = ", ".join(VALID_SCORING_PROFILES)
+        raise ValueError(f"Invalid scoring_profile: {profile!r}. Must be one of: {allowed}")
+    return cleaned
+
+
+def is_deal_discussion(
+    *,
+    title: str,
+    description: str = "",
+    channel: str = "",
+    raw: dict[str, Any] | None = None,
+) -> bool:
+    """Detect deal-discussion / chatter threads deterministically from title, text, and metadata."""
+    meta = raw or {}
+    if meta.get("is_discussion") is True:
+        return True
+    for key in ("thread_type", "post_type", "kind"):
+        val = str(meta.get(key) or "").strip().lower()
+        if val in _DISCUSSION_THREAD_TYPES and (
+            channel in DEAL_CHANNELS
+            or any(cue in f"{title} {description}".lower() for cue in _DEAL_CONTEXT_CUES)
+        ):
+            return True
+
+    combined = f"{title} {description}".lower()
+    if any(cue in combined for cue in _STRONG_DEAL_DISCUSSION_CUES):
+        return True
+
+    is_deal_context = channel in DEAL_CHANNELS or any(
+        cue in combined for cue in _DEAL_CONTEXT_CUES
+    )
+    if is_deal_context:
+        if any(cue in combined for cue in _GENERAL_DISCUSSION_CUES):
+            return True
+        if "?" in title or "？" in title:
+            return True
+
+    comments = meta.get("comments")
+    return (
+        channel in DEAL_CHANNELS
+        and _is_int(comments)
+        and comments >= DEAL_DISCUSSION_COMMENT_THRESHOLD
+    )
 
 
 @dataclass(slots=True)
@@ -218,6 +371,7 @@ class GraderConfig:
     model: str = DEFAULT_AI_MODEL
     timeout: float = DEFAULT_AI_TIMEOUT
     max_items: int = DEFAULT_AI_MAX_ITEMS
+    scoring_profile: str = DEFAULT_SCORING_PROFILE
 
     def __post_init__(self) -> None:
         self.api_key = (self.api_key or "").strip() or None
@@ -225,6 +379,7 @@ class GraderConfig:
         self.model = (self.model or DEFAULT_AI_MODEL).strip() or DEFAULT_AI_MODEL
         self.timeout = max(1.0, float(self.timeout))
         self.max_items = max(0, int(self.max_items))
+        self.scoring_profile = normalize_scoring_profile(self.scoring_profile)
 
     @property
     def ai_enabled(self) -> bool:
@@ -407,21 +562,68 @@ def _score_value_fallback(
     offer_type: str,
     credibility: str,
     expiring_24h: bool,
+    channel: str | None = None,
+    now: datetime | None = None,
+    scoring_profile: str = DEFAULT_SCORING_PROFILE,
 ) -> int:
-    score = 50
-    offer_bonus = {
-        "直接免费": 15,
-        "条件免费": 8,
-        "试用": 4,
-        "付费": 2,
-        "抽奖": -10,
-    }
-    score += offer_bonus.get(offer_type, 0)
-
-    if expiring_24h:
-        score += 10
-
+    profile = normalize_scoring_profile(scoring_profile)
     raw = item.raw or {}
+    resolved_channel = channel or _refine_channel_fallback(item, offer_type)
+    score = 50
+
+    if profile == SCORING_PROFILE_LEGACY_DEAL_FIRST:
+        offer_bonus = {
+            "直接免费": 15,
+            "条件免费": 8,
+            "试用": 4,
+            "付费": 2,
+            "抽奖": -10,
+        }
+        score += offer_bonus.get(offer_type, 0)
+
+        if expiring_24h:
+            score += 10
+    else:
+        discussion = is_deal_discussion(
+            title=item.title,
+            description=str(raw.get("description") or ""),
+            channel=resolved_channel,
+            raw=raw,
+        )
+        offer_bonus = {
+            "直接免费": 6,
+            "条件免费": 3,
+            "试用": 1,
+            "付费": 0,
+            "抽奖": -12,
+        }
+        score += offer_bonus.get(offer_type, 0)
+
+        if expiring_24h and not discussion:
+            score += 3
+
+        if discussion:
+            score -= 12
+
+        pub_dt = parse_iso_datetime(item.published_at)
+        if pub_dt is not None:
+            now_utc = _ensure_utc(now or datetime.now(UTC))
+            age_hours = max(0.0, (now_utc - pub_dt).total_seconds() / 3600.0)
+            if resolved_channel in NEWS_CHANNELS:
+                if age_hours <= 6.0:
+                    score += 14
+                elif age_hours <= 24.0:
+                    score += 8
+                elif age_hours > 48.0:
+                    score -= 6
+            else:
+                if age_hours <= 6.0:
+                    score += 4
+                elif age_hours > 48.0:
+                    score -= 10
+                elif age_hours > 24.0:
+                    score -= 6
+
     stars = raw.get("stars")
     if _is_int(stars):
         if stars >= 10000:
@@ -454,10 +656,13 @@ def _score_value_fallback(
 
     comments = raw.get("comments")
     if _is_int(comments):
-        if comments >= 100:
-            score += 6
-        elif comments >= 20:
-            score += 3
+        if profile == SCORING_PROFILE_LEGACY_DEAL_FIRST:
+            if comments >= 100:
+                score += 6
+            elif comments >= 20:
+                score += 3
+        elif resolved_channel not in DEAL_CHANNELS and comments >= 50:
+            score += 2
 
     if credibility == CREDIBILITY_UNVERIFIED:
         score -= 15
@@ -465,8 +670,14 @@ def _score_value_fallback(
     return max(0, min(100, score))
 
 
-def grade_item_fallback(item: Item, *, now: datetime | None = None) -> GradeResult:
+def grade_item_fallback(
+    item: Item,
+    *,
+    now: datetime | None = None,
+    scoring_profile: str = DEFAULT_SCORING_PROFILE,
+) -> GradeResult:
     """Deterministic offline grader used when AI credentials are absent or API calls fail."""
+    profile = normalize_scoring_profile(scoring_profile)
     now_utc = _ensure_utc(now or datetime.now(UTC))
     credibility = determine_credibility(item)
     base_channel = map_channel(item.category_hint)
@@ -479,6 +690,9 @@ def grade_item_fallback(item: Item, *, now: datetime | None = None) -> GradeResu
         offer_type=offer_type,
         credibility=credibility,
         expiring_24h=expiring_24h,
+        channel=channel,
+        now=now_utc,
+        scoring_profile=profile,
     )
     return GradeResult(
         value_score=value_score,
@@ -509,14 +723,24 @@ def _strip_json_fences(content: str) -> str:
     return text.strip()
 
 
-def _build_system_prompt() -> str:
+def _build_system_prompt(scoring_profile: str = DEFAULT_SCORING_PROFILE) -> str:
+    profile = normalize_scoring_profile(scoring_profile)
     offer_list = "、".join(OFFER_TYPES)
     channel_list = "、".join(CHANNELS)
+    if profile == SCORING_PROFILE_LEGACY_DEAL_FIRST:
+        score_guidance = "- value_score: 0 到 100 的整数，评估对技术用户/羊毛党的实用价值。\n"
+    else:
+        score_guidance = (
+            "- value_score: 0 到 100 的整数。当前采用 fresh_news_first 策略："
+            "优先高分评估 24 小时内的新鲜 AI/科技情报、模型动态与开源项目发布；"
+            "对羊毛/优惠讨论帖、求助提问帖、高评论水贴及超过 24 小时的陈旧优惠降权打分，"
+            "不要仅因免费或评论多而虚高评分。\n"
+        )
     return (
         "你是 DealIntel Center 情报分级助手。请严格根据提供的真实元数据返回单个 JSON 对象，"
         "不得编造链接、价格、截止时间或未核实结论。\n"
         "JSON 字段要求：\n"
-        "- value_score: 0 到 100 的整数，评估对技术用户/羊毛党的实用价值。\n"
+        f"{score_guidance}"
         f"- offer_type: 必须严格为以下五选一：{offer_list}。\n"
         f"- channel: 必须严格为以下六选一：{channel_list}。\n"
         f"- credibility: 必须为「{CREDIBILITY_VERIFIED}」或「{CREDIBILITY_UNVERIFIED}」。"
@@ -580,7 +804,10 @@ class ItemGrader:
             "temperature": 0.1,
             "response_format": {"type": "json_object"},
             "messages": [
-                {"role": "system", "content": _build_system_prompt()},
+                {
+                    "role": "system",
+                    "content": _build_system_prompt(self.config.scoring_profile),
+                },
                 {"role": "user", "content": _build_user_payload(item, now_utc.isoformat())},
             ],
         }
@@ -690,7 +917,11 @@ class ItemGrader:
         """Grade an item via OpenAI-compatible API, falling back deterministically on any issue."""
         now_utc = _ensure_utc(now or datetime.now(UTC))
         if not self.config.ai_enabled or self.ai_calls_attempted >= self.config.max_items:
-            return grade_item_fallback(item, now=now_utc)
+            return grade_item_fallback(
+                item,
+                now=now_utc,
+                scoring_profile=self.config.scoring_profile,
+            )
 
         self.ai_calls_attempted += 1
         try:
@@ -709,4 +940,8 @@ class ItemGrader:
             KeyError,
             TypeError,
         ):
-            return grade_item_fallback(item, now=now_utc)
+            return grade_item_fallback(
+                item,
+                now=now_utc,
+                scoring_profile=self.config.scoring_profile,
+            )

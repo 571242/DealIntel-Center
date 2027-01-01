@@ -145,9 +145,11 @@ def test_select_brief_items_composite_score_and_diversity_cap() -> None:
         3, source="github_trending", value_score=92
     )  # 92
 
-    assert compute_brief_composite_score(expiring_deal) == 100
-    assert compute_brief_composite_score(corroborated) == 98
-    assert compute_brief_composite_score(single_high) == 92
+    assert (
+        compute_brief_composite_score(expiring_deal, scoring_profile="legacy_deal_first") == 100
+    )
+    assert compute_brief_composite_score(corroborated, scoring_profile="legacy_deal_first") == 98
+    assert compute_brief_composite_score(single_high, scoring_profile="legacy_deal_first") == 92
 
     # Dominant source has 6 very high-scoring items; diversity cap (2) must prevent crowding out.
     items = [
@@ -164,7 +166,7 @@ def test_select_brief_items_composite_score_and_diversity_cap() -> None:
         _make_m3_item(11, source="hotlist_v2ex", value_score=66),
     ]
 
-    selected = select_brief_items(items, max_items=8)
+    selected = select_brief_items(items, max_items=8, scoring_profile="legacy_deal_first")
     assert len(selected) == 8
     # Top 3 ordered by composite score: expiring (100) > corroborated (98) > single_high (92)
     assert [item.id for item in selected[:3]] == [1, 2, 3]
@@ -282,6 +284,7 @@ def test_generate_static_site_m3_badges_legacy_guard_and_m3_copy(tmp_path: Path)
         items=[legacy_ungraded, graded_merged],
         site_dir=site_dir,
         audit=audit,
+        scoring_profile="legacy_deal_first",
     )
     html_text = index_path.read_text(encoding="utf-8")
 
@@ -309,6 +312,7 @@ def test_generate_static_site_m3_badges_legacy_guard_and_m3_copy(tmp_path: Path)
 
     # data.json & audit.json are additive and backward-compatible.
     data = json.loads((site_dir / "data.json").read_text(encoding="utf-8"))
+    assert data["scoring_profile"] == "legacy_deal_first"
     assert data["expiring_24h_count"] == 1
     assert data["expiring_soon"] == 1
     assert data["brief"][0]["id"] == 1

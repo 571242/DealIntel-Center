@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from pipeline.audit import RunAudit
+from pipeline.grader import DEFAULT_SCORING_PROFILE, normalize_scoring_profile
 from pipeline.site_generator import (
     BRIEF_MAX_ITEMS,
     BRIEF_MAX_PER_SOURCE,
@@ -70,12 +71,22 @@ def _build_run_health(audit: RunAudit | None) -> dict[str, Any]:
     }
 
 
-def serialize_brief_item(item: StoredItem) -> dict[str, Any]:
+def serialize_brief_item(
+    item: StoredItem,
+    *,
+    now: datetime | None = None,
+    scoring_profile: str = DEFAULT_SCORING_PROFILE,
+) -> dict[str, Any]:
     """Serialize a StoredItem into the slim consumer contract without raw payloads."""
+    profile = normalize_scoring_profile(scoring_profile)
     return {
         "canonical_url": item.canonical_url,
         "channel": item.channel,
-        "composite_score": compute_brief_composite_score(item),
+        "composite_score": compute_brief_composite_score(
+            item,
+            now=now,
+            scoring_profile=profile,
+        ),
         "credibility": item.credibility,
         "deadline_at": item.deadline_at,
         "expire_at": item.expire_at,
@@ -103,13 +114,19 @@ def build_daily_brief_payload(
     tz: tzinfo = UTC,
     max_items: int = BRIEF_MAX_ITEMS,
     max_per_source: int = BRIEF_MAX_PER_SOURCE,
+    now: datetime | None = None,
+    scoring_profile: str = DEFAULT_SCORING_PROFILE,
 ) -> tuple[str, dict[str, Any]]:
     """Build the versioned daily brief JSON payload and return (brief_date, payload)."""
+    profile = normalize_scoring_profile(scoring_profile)
+    ref_now = now or datetime.now(UTC)
     ts, brief_date = _resolve_timestamp_and_date(generated_at, tz=tz)
     brief_items = select_brief_items(
         items,
         max_items=max_items,
         max_per_source=max_per_source,
+        now=ref_now,
+        scoring_profile=profile,
     )
     expiring_24h_count = sum(1 for item in items if item.expiring_24h)
 
@@ -121,7 +138,10 @@ def build_daily_brief_payload(
         "total_active": len(items),
         "expiring_24h_count": expiring_24h_count,
         "run": _build_run_health(audit),
-        "brief": [serialize_brief_item(item) for item in brief_items],
+        "brief": [
+            serialize_brief_item(item, now=ref_now, scoring_profile=profile)
+            for item in brief_items
+        ],
     }
     return brief_date, payload
 
@@ -139,6 +159,8 @@ def export_daily_brief(
     tz: tzinfo = UTC,
     max_items: int = BRIEF_MAX_ITEMS,
     max_per_source: int = BRIEF_MAX_PER_SOURCE,
+    now: datetime | None = None,
+    scoring_profile: str = DEFAULT_SCORING_PROFILE,
 ) -> BriefExportResult:
     """Write deterministic brief-YYYY-MM-DD.json and latest.json into brief_dir."""
     brief_dir.mkdir(parents=True, exist_ok=True)
@@ -149,6 +171,8 @@ def export_daily_brief(
         tz=tz,
         max_items=max_items,
         max_per_source=max_per_source,
+        now=now,
+        scoring_profile=scoring_profile,
     )
 
     dated_filename = f"brief-{brief_date}.json"

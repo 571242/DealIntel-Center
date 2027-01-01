@@ -20,6 +20,8 @@ from pipeline.grader import (
     DEFAULT_AI_MAX_ITEMS,
     DEFAULT_AI_MODEL,
     DEFAULT_AI_TIMEOUT,
+    DEFAULT_SCORING_PROFILE,
+    VALID_SCORING_PROFILES,
 )
 from pipeline.runner import PipelineConfig, run_pipeline
 from pipeline.site_generator import generate_static_site
@@ -167,6 +169,15 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Maximum new items to grade via AI per run (env: DEALINTEL_AI_MAX_ITEMS).",
     )
     run_cmd.add_argument(
+        "--scoring-profile",
+        choices=VALID_SCORING_PROFILES,
+        default=_env_str("DEALINTEL_SCORING_PROFILE", DEFAULT_SCORING_PROFILE).lower(),
+        help=(
+            "Scoring and brief ranking profile: fresh_news_first (default) or "
+            "legacy_deal_first (env: DEALINTEL_SCORING_PROFILE)."
+        ),
+    )
+    run_cmd.add_argument(
         "--blockwords",
         default=os.environ.get("DEALINTEL_BLOCKWORDS"),
         help=(
@@ -211,6 +222,15 @@ def _build_parser() -> argparse.ArgumentParser:
             "(brief-YYYY-MM-DD.json and latest.json; env: DEALINTEL_BRIEF_DIR)."
         ),
     )
+    render_cmd.add_argument(
+        "--scoring-profile",
+        choices=VALID_SCORING_PROFILES,
+        default=_env_str("DEALINTEL_SCORING_PROFILE", DEFAULT_SCORING_PROFILE).lower(),
+        help=(
+            "Brief ranking profile: fresh_news_first (default) or "
+            "legacy_deal_first (env: DEALINTEL_SCORING_PROFILE)."
+        ),
+    )
 
     return parser
 
@@ -225,11 +245,14 @@ def main(argv: list[str] | None = None) -> int:
         storage = SQLiteStorage(Path(args.db_path))
         storage.archive_expired_items()
         active_items = storage.list_items(status="active")
-        render_ts = datetime.now(UTC).isoformat()
+        render_dt = datetime.now(UTC)
+        render_ts = render_dt.isoformat()
         index_path = generate_static_site(
             items=active_items,
             site_dir=Path(args.site_dir),
             generated_at=render_ts,
+            now=render_dt,
+            scoring_profile=args.scoring_profile,
         )
         print(f"Rendered static site to {index_path} ({len(active_items)} active items)")
         if brief_dir is not None:
@@ -238,6 +261,8 @@ def main(argv: list[str] | None = None) -> int:
                 brief_dir=brief_dir,
                 audit=None,
                 generated_at=render_ts,
+                now=render_dt,
+                scoring_profile=args.scoring_profile,
             )
             print(
                 f"Exported daily brief to {result.dated_path} and {result.latest_path} "
@@ -266,6 +291,7 @@ def main(argv: list[str] | None = None) -> int:
         ai_model=args.ai_model,
         ai_timeout=max(1.0, args.ai_timeout),
         ai_max_items=max(0, args.ai_max_items),
+        scoring_profile=args.scoring_profile,
         blockwords_env=args.blockwords,
         blockwords_file=Path(blockwords_file_arg) if blockwords_file_arg else None,
     )
