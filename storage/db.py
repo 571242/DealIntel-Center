@@ -1,0 +1,405 @@
+from __future__ import annotations
+
+import json
+import sqlite3
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+VALID_STATUSES = ("active", "expired", "archived")
+
+
+@dataclass(slots=True)
+class StoredItem:
+    """Representation of a persisted intelligence item with lifecycle metadata."""
+
+    id: int
+    source: str
+    canonical_url: str
+    url: str
+    title: str
+    category_hint: str
+    channel: str
+    summary: str
+    credibility: str
+    published_at: str | None
+    raw: dict[str, Any]
+    first_seen: str
+    last_seen: str
+    expire_at: str
+    status: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "source": self.source,
+            "canonical_url": self.canonical_url,
+            "url": self.url,
+            "title": self.title,
+            "category_hint": self.category_hint,
+            "channel": self.channel,
+            "summary": self.summary,
+            "credibility": self.credibility,
+            "published_at": self.published_at,
+            "raw": self.raw,
+            "first_seen": self.first_seen,
+            "last_seen": self.last_seen,
+            "expire_at": self.expire_at,
+            "status": self.status,
+        }
+
+
+@dataclass(slots=True)
+class UpsertOutcome:
+    item_id: int
+    is_new: bool
+    reactivated: bool
+
+
+@dataclass(slots=True)
+class ExpiryArchiveOutcome:
+    expired_count: int
+    archived_count: int
+
+
+class SQLiteStorage:
+    """Single-file SQLite storage with lifecycle state tracking and history preservation."""
+
+    def __init__(self, db_path: Path | str, default_ttl_hours: int = 72) -> None:
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.default_ttl_hours = max(1, default_ttl_hours)
+        self._init_schema()
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self.db_path)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys = ON;")
+        return conn
+
+    def _init_schema(self) -> None:
+        with self._connect() as conn:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS items (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    source TEXT NOT NULL,
+                    canonical_url TEXT NOT NULL,
+                    url TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    category_hint TEXT NOT NULL,
+                    channel TEXT NOT NULL,
+                    summary TEXT NOT NULL,
+                    credibility TEXT NOT NULL,
+                    published_at TEXT,
+                    raw_json TEXT NOT NULL,
+                    first_seen TEXT NOT NULL,
+                    last_seen TEXT NOT NULL,
+                    expire_at TEXT NOT NULL,
+                    status TEXT NOT NULL CHECK(status IN ('active', 'expired', 'archived')),
+                    UNIQUE(source, canonical_url)
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_items_status_expire
+                    ON items(status, expire_at);
+
+                CREATE INDEX IF NOT EXISTS idx_items_channel_status
+                    ON items(channel, status, last_seen);
+
+                CREATE TABLE IF NOT EXISTS item_lifecycle_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    item_id INTEGER NOT NULL,
+                    from_status TEXT,
+                    to_status TEXT NOT NULL CHECK(to_status IN ('active', 'expired', 'archived')),
+                    occurred_at TEXT NOT NULL,
+                    note TEXT NOT NULL DEFAULT '',
+                    FOREIGN KEY(item_id) REFERENCES items(id) ON DELETE CASCADE
+                );
+
+                CREATE TABLE IF NOT EXISTS runs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    run_at TEXT NOT NULL,
+                    hits INTEGER NOT NULL,
+                    candidates INTEGER NOT NULL,
+                    stored INTEGER NOT NULL,
+                    duplicates INTEGER NOT NULL,
+                    filtered INTEGER NOT NULL,
+                    added INTEGER NOT NULL,
+                    source_coverage REAL NOT NULL,
+                    failed_sources_json TEXT NOT NULL,
+                    status TEXT NOT NULL
+                );
+                """
+            )
+
+    @staticmethod
+    def _to_iso(dt: datetime) -> str:
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=UTC)
+        return dt.astimezone(UTC).isoformat()
+
+    @staticmethod
+    def _row_to_item(row: sqlite3.Row) -> StoredItem:
+        return StoredItem(
+            id=int(row["id"]),
+            source=str(row["source"]),
+            canonical_url=str(row["canonical_url"]),
+            url=str(row["url"]),
+            title=str(row["title"]),
+            category_hint=str(row["category_hint"]),
+            channel=str(row["channel"]),
+            summary=str(row["summary"]),
+            credibility=str(row["credibility"]),
+            published_at=row["published_at"],
+            raw=json.loads(row["raw_json"]),
+            first_seen=str(row["first_seen"]),
+            last_seen=str(row["last_seen"]),
+            expire_at=str(row["expire_at"]),
+            status=str(row["status"]),
+        )
+
+    def upsert_item(
+        self,
+        *,
+        source: str,
+        canonical_url: str,
+        url: str,
+        title: str,
+        category_hint: str,
+        channel: str,
+        summary: str,
+        credibility: str,
+        published_at: str | None,
+        raw: dict[str, Any],
+        now: datetime | None = None,
+        expire_at: datetime | None = None,
+    ) -> UpsertOutcome:
+        now_dt = now or datetime.now(UTC)
+        now_iso = self._to_iso(now_dt)
+        expire_iso = self._to_iso(expire_at or (now_dt + timedelta(hours=self.default_ttl_hours)))
+        raw_json = json.dumps(raw, ensure_ascii=False, sort_keys=True)
+
+        with self._connect() as conn:
+            existing = conn.execute(
+                """
+                SELECT id, status FROM items
+                WHERE source = ? AND canonical_url = ?
+                """,
+                (source, canonical_url),
+            ).fetchone()
+
+            if existing is None:
+                cursor = conn.execute(
+                    """
+                    INSERT INTO items (
+                        source, canonical_url, url, title, category_hint,
+                        channel, summary, credibility, published_at, raw_json,
+                        first_seen, last_seen, expire_at, status
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active')
+                    """,
+                    (
+                        source,
+                        canonical_url,
+                        url,
+                        title,
+                        category_hint,
+                        channel,
+                        summary,
+                        credibility,
+                        published_at,
+                        raw_json,
+                        now_iso,
+                        now_iso,
+                        expire_iso,
+                    ),
+                )
+                item_id = int(cursor.lastrowid)
+                conn.execute(
+                    """
+                    INSERT INTO item_lifecycle_events (
+                        item_id, from_status, to_status, occurred_at, note
+                    ) VALUES (?, NULL, 'active', ?, 'first_seen')
+                    """,
+                    (item_id, now_iso),
+                )
+                return UpsertOutcome(item_id=item_id, is_new=True, reactivated=False)
+
+            item_id = int(existing["id"])
+            prev_status = str(existing["status"])
+            reactivated = prev_status != "active"
+            conn.execute(
+                """
+                UPDATE items
+                SET url = ?,
+                    title = ?,
+                    category_hint = ?,
+                    channel = ?,
+                    summary = ?,
+                    credibility = ?,
+                    published_at = COALESCE(?, published_at),
+                    raw_json = ?,
+                    last_seen = ?,
+                    expire_at = ?,
+                    status = 'active'
+                WHERE id = ?
+                """,
+                (
+                    url,
+                    title,
+                    category_hint,
+                    channel,
+                    summary,
+                    credibility,
+                    published_at,
+                    raw_json,
+                    now_iso,
+                    expire_iso,
+                    item_id,
+                ),
+            )
+            if reactivated:
+                conn.execute(
+                    """
+                    INSERT INTO item_lifecycle_events (
+                        item_id, from_status, to_status, occurred_at, note
+                    ) VALUES (?, ?, 'active', ?, 'reactivated_on_reappearance')
+                    """,
+                    (item_id, prev_status, now_iso),
+                )
+            return UpsertOutcome(item_id=item_id, is_new=False, reactivated=reactivated)
+
+    def archive_expired_items(self, now: datetime | None = None) -> ExpiryArchiveOutcome:
+        """Mark items past expire_at as expired, then automatically archive them.
+
+        Rows remain in SQLite with full lifecycle events preserved for topic history.
+        """
+        now_iso = self._to_iso(now or datetime.now(UTC))
+        with self._connect() as conn:
+            to_expire = conn.execute(
+                """
+                SELECT id FROM items
+                WHERE status = 'active' AND expire_at <= ?
+                """,
+                (now_iso,),
+            ).fetchall()
+
+            expired_ids = [int(row["id"]) for row in to_expire]
+            for item_id in expired_ids:
+                conn.execute(
+                    "UPDATE items SET status = 'expired' WHERE id = ?",
+                    (item_id,),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO item_lifecycle_events (
+                        item_id, from_status, to_status, occurred_at, note
+                    ) VALUES (?, 'active', 'expired', ?, 'expire_at_reached')
+                    """,
+                    (item_id, now_iso),
+                )
+
+            to_archive = conn.execute(
+                "SELECT id FROM items WHERE status = 'expired'"
+            ).fetchall()
+            archived_ids = [int(row["id"]) for row in to_archive]
+            for item_id in archived_ids:
+                conn.execute(
+                    "UPDATE items SET status = 'archived' WHERE id = ?",
+                    (item_id,),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO item_lifecycle_events (
+                        item_id, from_status, to_status, occurred_at, note
+                    ) VALUES (?, 'expired', 'archived', ?, 'auto_archived')
+                    """,
+                    (item_id, now_iso),
+                )
+
+        return ExpiryArchiveOutcome(
+            expired_count=len(expired_ids),
+            archived_count=len(archived_ids),
+        )
+
+    def list_items(
+        self,
+        *,
+        status: str | None = "active",
+        limit: int | None = None,
+    ) -> list[StoredItem]:
+        query = "SELECT * FROM items"
+        params: list[Any] = []
+        if status is not None:
+            if status not in VALID_STATUSES:
+                raise ValueError(f"Invalid status: {status!r}")
+            query += " WHERE status = ?"
+            params.append(status)
+        query += " ORDER BY last_seen DESC, id DESC"
+        if limit is not None:
+            query += " LIMIT ?"
+            params.append(limit)
+
+        with self._connect() as conn:
+            rows = conn.execute(query, params).fetchall()
+        return [self._row_to_item(row) for row in rows]
+
+    def count_items(self, status: str | None = None) -> int:
+        query = "SELECT COUNT(*) AS cnt FROM items"
+        params: list[Any] = []
+        if status is not None:
+            query += " WHERE status = ?"
+            params.append(status)
+        with self._connect() as conn:
+            row = conn.execute(query, params).fetchone()
+        return int(row["cnt"]) if row else 0
+
+    def get_lifecycle_events(self, item_id: int) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT from_status, to_status, occurred_at, note
+                FROM item_lifecycle_events
+                WHERE item_id = ?
+                ORDER BY id ASC
+                """,
+                (item_id,),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def record_run(
+        self,
+        *,
+        run_at: str,
+        hits: int,
+        candidates: int,
+        stored: int,
+        duplicates: int,
+        filtered: int,
+        added: int,
+        source_coverage: float,
+        failed_sources: list[str],
+        status: str,
+    ) -> int:
+        with self._connect() as conn:
+            cursor = conn.execute(
+                """
+                INSERT INTO runs (
+                    run_at, hits, candidates, stored, duplicates, filtered, added,
+                    source_coverage, failed_sources_json, status
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    run_at,
+                    hits,
+                    candidates,
+                    stored,
+                    duplicates,
+                    filtered,
+                    added,
+                    source_coverage,
+                    json.dumps(failed_sources, ensure_ascii=False),
+                    status,
+                ),
+            )
+            return int(cursor.lastrowid)

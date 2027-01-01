@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>GitHub Blog</title>
+  <link href="https://github.blog/"/>
+  <entry>
+    <title>GitHub Actions Free Tier Update</title>
+    <link rel="alternate" href="https://github.blog/news-insights/product-news/actions-update/"/>
+    <updated>2026-12-30T09:15:00Z</updated>
+    <summary>Updates to open-source runner minutes and caching efficiency.</summary>
+  </entry>
+  <entry>
+    <title>Open Source Security Grants</title>
+    <link rel="alternate" href="https://github.blog/open-source/security-grants/?fbclid=abc123"/>
+    <published>2026-12-29T18:00:00Z</published>
+    <summary>Funding program for critical open-source maintainers.</summary>
+  </entry>
+</feed>

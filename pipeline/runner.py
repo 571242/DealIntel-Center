@@ -1,0 +1,198 @@
+from __future__ import annotations
+
+from collections.abc import Sequence
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+
+from collectors.base import BaseCollector
+from collectors.github_trending import GitHubTrendingCollector
+from collectors.http_client import RateLimitedCachedHttpClient
+from collectors.models import CollectorResult, Item
+from collectors.rss import RssCollector, parse_rss_feeds_env
+from pipeline.audit import RunAudit, write_audit_logs
+from pipeline.channels import build_plain_summary, determine_credibility, map_channel
+from pipeline.normalize import normalize_url
+from pipeline.site_generator import generate_static_site
+from storage.db import SQLiteStorage
+
+
+@dataclass(slots=True)
+class PipelineConfig:
+    db_path: Path = Path("storage/dealintel.db")
+    cache_dir: Path = Path("storage/cache")
+    audit_dir: Path = Path("storage/runs")
+    site_dir: Path = Path("site")
+    min_request_interval: float = 1.0
+    http_cache_ttl: int = 1800
+    item_ttl_hours: int = 72
+    rss_feeds_env: str | None = None
+    allow_localhost_urls: bool = False
+
+
+def build_default_collectors(config: PipelineConfig) -> list[BaseCollector]:
+    http_client = RateLimitedCachedHttpClient(
+        cache_dir=config.cache_dir,
+        min_interval_seconds=config.min_request_interval,
+        default_ttl_seconds=config.http_cache_ttl,
+    )
+    collectors: list[BaseCollector] = [
+        GitHubTrendingCollector(http_client=http_client, ttl_seconds=config.http_cache_ttl),
+    ]
+    for feed in parse_rss_feeds_env(config.rss_feeds_env):
+        collectors.append(RssCollector(http_client=http_client, feed=feed))
+    return collectors
+
+
+def run_pipeline(
+    config: PipelineConfig,
+    *,
+    collectors: Sequence[BaseCollector] | None = None,
+    now: datetime | None = None,
+) -> RunAudit:
+    """Execute M1 pipeline: collect -> normalize/dedupe -> store/archive -> site -> audit."""
+    run_dt = now or datetime.now(UTC)
+    run_at = (
+        run_dt.astimezone(UTC).isoformat()
+        if run_dt.tzinfo
+        else run_dt.replace(tzinfo=UTC).isoformat()
+    )
+
+    active_collectors = (
+        list(collectors) if collectors is not None else build_default_collectors(config)
+    )
+    storage = SQLiteStorage(config.db_path, default_ttl_hours=config.item_ttl_hours)
+
+    results: list[CollectorResult] = []
+    for collector in active_collectors:
+        try:
+            res = collector.collect()
+        except Exception as exc:  # noqa: BLE001
+            res = CollectorResult(
+                source_name=getattr(collector, "source_name", collector.__class__.__name__),
+                items=[],
+                error=str(exc),
+                fetched_at=run_at,
+            )
+        results.append(res)
+
+    failed_sources: list[str] = []
+    failed_source_errors: dict[str, str] = {}
+    cached_sources: list[str] = []
+    raw_items: list[Item] = []
+
+    for res in results:
+        if not res.ok:
+            failed_sources.append(res.source_name)
+            failed_source_errors[res.source_name] = res.error or "unknown error"
+        else:
+            if res.from_cache:
+                cached_sources.append(res.source_name)
+            raw_items.extend(res.items)
+
+    hits = len(raw_items)
+    filtered = 0
+    duplicates = 0
+    candidates = 0
+    added = 0
+    added_by_source: dict[str, int] = {}
+
+    seen_identities: set[tuple[str, str]] = set()
+    normalized_batch: list[tuple[Item, str]] = []
+
+    for item in raw_items:
+        if not item.title or not item.source:
+            filtered += 1
+            continue
+        canonical = normalize_url(item.url, allow_localhost=config.allow_localhost_urls)
+        if canonical is None:
+            filtered += 1
+            continue
+        identity = (item.source, canonical)
+        if identity in seen_identities:
+            duplicates += 1
+            continue
+        seen_identities.add(identity)
+        normalized_batch.append((item, canonical))
+
+    candidates = len(normalized_batch)
+
+    for item, canonical in normalized_batch:
+        channel = map_channel(item.category_hint)
+        credibility = determine_credibility(item)
+        summary = build_plain_summary(item, credibility)
+        outcome = storage.upsert_item(
+            source=item.source,
+            canonical_url=canonical,
+            url=item.url,
+            title=item.title,
+            category_hint=item.category_hint,
+            channel=channel,
+            summary=summary,
+            credibility=credibility,
+            published_at=item.published_at,
+            raw=item.raw,
+            now=run_dt,
+        )
+        if outcome.is_new:
+            added += 1
+            added_by_source[item.source] = added_by_source.get(item.source, 0) + 1
+        else:
+            duplicates += 1
+
+    expiry_outcome = storage.archive_expired_items(now=run_dt)
+    active_items = storage.list_items(status="active")
+    stored = len(active_items)
+
+    total_sources = len(results)
+    succeeded_sources = total_sources - len(failed_sources)
+    source_coverage = (succeeded_sources / total_sources) if total_sources > 0 else 0.0
+
+    if total_sources == 0 or succeeded_sources == 0:
+        status = "failed"
+    elif failed_sources:
+        status = "partial_failure"
+    else:
+        status = "ok"
+
+    audit = RunAudit(
+        run_at=run_at,
+        hits=hits,
+        candidates=candidates,
+        stored=stored,
+        duplicates=duplicates,
+        filtered=filtered,
+        added=added,
+        total_sources=total_sources,
+        succeeded_sources=succeeded_sources,
+        source_coverage=source_coverage,
+        failed_sources=failed_sources,
+        failed_source_errors=failed_source_errors,
+        added_by_source=added_by_source,
+        archived_expired=expiry_outcome.archived_count,
+        cached_sources=cached_sources,
+        status=status,
+    )
+
+    storage.record_run(
+        run_at=audit.run_at,
+        hits=audit.hits,
+        candidates=audit.candidates,
+        stored=audit.stored,
+        duplicates=audit.duplicates,
+        filtered=audit.filtered,
+        added=audit.added,
+        source_coverage=audit.source_coverage,
+        failed_sources=audit.failed_sources,
+        status=audit.status,
+    )
+
+    write_audit_logs(audit, config.audit_dir)
+    generate_static_site(
+        items=active_items,
+        site_dir=config.site_dir,
+        audit=audit,
+        generated_at=run_at,
+    )
+
+    return audit

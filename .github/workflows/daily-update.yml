@@ -1,0 +1,170 @@
+name: Daily Intelligence Update
+
+on:
+  schedule:
+    # 08:30 CST (UTC+8) == 00:30 UTC daily
+    - cron: "30 0 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+  issues: write
+
+concurrency:
+  group: daily-intelligence-pages
+  cancel-in-progress: false
+
+jobs:
+  collect-and-build:
+    runs-on: ubuntu-latest
+    outputs:
+      pipeline_exit_code: ${{ steps.run_pipeline.outputs.exit_code }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Set up Python 3.12
+        run: uv python install 3.12
+
+      - name: Sync dependencies
+        run: uv sync --frozen
+
+      - name: Restore SQLite state cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            storage/dealintel.db
+            storage/cache
+          key: dealintel-state-${{ github.run_id }}
+          restore-keys: |
+            dealintel-state-
+
+      - name: Run M1 collection pipeline and static site generator
+        id: run_pipeline
+        env:
+          DEALINTEL_RSS_FEEDS: ${{ secrets.DEALINTEL_RSS_FEEDS }}
+          DEALINTEL_DB_PATH: storage/dealintel.db
+          DEALINTEL_SITE_DIR: site
+          DEALINTEL_CACHE_DIR: storage/cache
+          DEALINTEL_AUDIT_DIR: storage/runs
+          DEALINTEL_FAIL_ON_SOURCE_ERROR: "1"
+        run: |
+          set +e
+          uv run dealintel run
+          code=$?
+          echo "exit_code=${code}" >> "${GITHUB_OUTPUT}"
+          if [ -f storage/runs/latest-run.md ]; then
+            cat storage/runs/latest-run.md >> "${GITHUB_STEP_SUMMARY}"
+          fi
+          exit 0
+
+      - name: Upload per-run audit artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dealintel-audit-${{ github.run_id }}
+          path: storage/runs/
+          if-no-files-found: warn
+
+      - name: Configure GitHub Pages
+        if: hashFiles('site/index.html') != ''
+        uses: actions/configure-pages@v5
+
+      - name: Upload static site artifact for GitHub Pages
+        if: hashFiles('site/index.html') != ''
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+
+      - name: Fail step if any collector or pipeline step failed
+        if: steps.run_pipeline.outputs.exit_code != '0'
+        run: |
+          echo "DealIntel pipeline reported failures (exit_code=${{ steps.run_pipeline.outputs.exit_code }})."
+          exit 1
+
+      - name: Notify failure via Webhook (optional)
+        if: failure() && secrets.DEALINTEL_ALERT_WEBHOOK_URL != ''
+        env:
+          ALERT_WEBHOOK_URL: ${{ secrets.DEALINTEL_ALERT_WEBHOOK_URL }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          python3 - <<'PY'
+          import json, os, urllib.request
+          url = os.environ["ALERT_WEBHOOK_URL"]
+          payload = {
+              "text": f"[DealIntel Center] Daily update failed or had collector errors: {os.environ['RUN_URL']}"
+          }
+          req = urllib.request.Request(
+              url,
+              data=json.dumps(payload).encode("utf-8"),
+              headers={"Content-Type": "application/json"},
+              method="POST",
+          )
+          with urllib.request.urlopen(req, timeout=15) as resp:
+              print(f"Webhook alert sent: HTTP {resp.status}")
+          PY
+
+      - name: Raise visible GitHub Issue alert on failure
+        if: failure()
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require("fs");
+            const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+            let auditMd = "_No audit markdown file was generated._";
+            if (fs.existsSync("storage/runs/latest-run.md")) {
+              auditMd = fs.readFileSync("storage/runs/latest-run.md", "utf8");
+            }
+            const title = "[Alert] DealIntel Daily Update Failure";
+            const body = [
+              `Daily update workflow run failed or encountered collector errors.`,
+              ``,
+              `- **Workflow Run**: ${runUrl}`,
+              `- **Timestamp (UTC)**: ${new Date().toISOString()}`,
+              ``,
+              `### Latest Audit Summary`,
+              ``,
+              auditMd,
+            ].join("\n");
+
+            const openIssues = await github.rest.issues.listForRepo({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              state: "open",
+              per_page: 50,
+            });
+            const existing = openIssues.data.find((i) => i.title === title);
+            if (existing) {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: existing.number,
+                body,
+              });
+            } else {
+              await github.rest.issues.create({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                title,
+                body,
+              });
+            }
+
+  deploy:
+    needs: collect-and-build
+    if: always() && (needs.collect-and-build.outputs.pipeline_exit_code == '0' || needs.collect-and-build.outputs.pipeline_exit_code == '2')
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

@@ -1,0 +1,126 @@
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+from pathlib import Path
+
+from pipeline.runner import PipelineConfig, run_pipeline
+from pipeline.site_generator import generate_static_site
+from storage.db import SQLiteStorage
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="dealintel",
+        description=(
+            "DealIntel Center M1 CLI: collect, store, archive, audit, and render static site."
+        ),
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    run_cmd = sub.add_parser(
+        "run",
+        help="Run collectors, update SQLite, archive expired items, and render site.",
+    )
+    run_cmd.add_argument(
+        "--db-path",
+        default=os.environ.get("DEALINTEL_DB_PATH", "storage/dealintel.db"),
+        help="Path to SQLite database file.",
+    )
+    run_cmd.add_argument(
+        "--cache-dir",
+        default=os.environ.get("DEALINTEL_CACHE_DIR", "storage/cache"),
+        help="Directory for local HTTP response cache.",
+    )
+    run_cmd.add_argument(
+        "--audit-dir",
+        default=os.environ.get("DEALINTEL_AUDIT_DIR", "storage/runs"),
+        help="Directory for JSON/Markdown per-run audit logs.",
+    )
+    run_cmd.add_argument(
+        "--site-dir",
+        default=os.environ.get("DEALINTEL_SITE_DIR", "site"),
+        help="Output directory for generated static site.",
+    )
+    run_cmd.add_argument(
+        "--min-interval",
+        type=float,
+        default=float(os.environ.get("DEALINTEL_MIN_INTERVAL", "1.0")),
+        help="Per-host minimum request interval in seconds.",
+    )
+    run_cmd.add_argument(
+        "--cache-ttl",
+        type=int,
+        default=int(os.environ.get("DEALINTEL_HTTP_CACHE_TTL", "1800")),
+        help="Local HTTP cache TTL in seconds.",
+    )
+    run_cmd.add_argument(
+        "--item-ttl-hours",
+        type=int,
+        default=int(os.environ.get("DEALINTEL_ITEM_TTL_HOURS", "72")),
+        help="Active item expiry TTL in hours before automatic archiving.",
+    )
+    run_cmd.add_argument(
+        "--fail-on-source-error",
+        action="store_true",
+        default=os.environ.get("DEALINTEL_FAIL_ON_SOURCE_ERROR", "1") == "1",
+        help="Exit non-zero if any collector fails (default: enabled for non-silent alerting).",
+    )
+    run_cmd.add_argument(
+        "--allow-partial",
+        action="store_true",
+        help="Only exit non-zero if all collectors fail.",
+    )
+
+    render_cmd = sub.add_parser(
+        "render",
+        help="Render the static site from existing SQLite storage without network requests.",
+    )
+    render_cmd.add_argument(
+        "--db-path",
+        default=os.environ.get("DEALINTEL_DB_PATH", "storage/dealintel.db"),
+    )
+    render_cmd.add_argument(
+        "--site-dir",
+        default=os.environ.get("DEALINTEL_SITE_DIR", "site"),
+    )
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = _build_parser()
+    args = parser.parse_args(argv)
+
+    if args.command == "render":
+        storage = SQLiteStorage(Path(args.db_path))
+        storage.archive_expired_items()
+        active_items = storage.list_items(status="active")
+        index_path = generate_static_site(items=active_items, site_dir=Path(args.site_dir))
+        print(f"Rendered static site to {index_path} ({len(active_items)} active items)")
+        return 0
+
+    config = PipelineConfig(
+        db_path=Path(args.db_path),
+        cache_dir=Path(args.cache_dir),
+        audit_dir=Path(args.audit_dir),
+        site_dir=Path(args.site_dir),
+        min_request_interval=args.min_interval,
+        http_cache_ttl=args.cache_ttl,
+        item_ttl_hours=args.item_ttl_hours,
+        rss_feeds_env=os.environ.get("DEALINTEL_RSS_FEEDS"),
+    )
+    audit = run_pipeline(config)
+    print(json.dumps(audit.to_dict(), ensure_ascii=False, indent=2))
+
+    if audit.status == "failed":
+        return 1
+    if audit.failed_sources and args.fail_on_source_error and not args.allow_partial:
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

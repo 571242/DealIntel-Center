@@ -1,0 +1,704 @@
+from __future__ import annotations
+
+import html
+import json
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+from pipeline.audit import RunAudit
+from pipeline.channels import CHANNELS, CREDIBILITY_UNVERIFIED
+from storage.db import StoredItem
+
+BRIEF_MIN_TARGET = 6
+BRIEF_MAX_ITEMS = 8
+
+
+@dataclass(frozen=True, slots=True)
+class UncoveredSourceNotice:
+    name: str
+    milestone: str
+    reason: str
+
+
+UNCOVERED_SOURCES: tuple[UncoveredSourceNotice, ...] = (
+    UncoveredSourceNotice(
+        name="微博 / 知乎 / B站 / 抖音 / HackerNews 多平台热榜",
+        milestone="M2",
+        reason="计划在 M2 热榜层接入 6+ 平台热榜与自适应抓取间隔。",
+    ),
+    UncoveredSourceNotice(
+        name="LINUX DO 福利·AI·开源板块 / Reddit / 官网活动页",
+        milestone="M4",
+        reason="计划在 M4 定向源接入，遵守源站限速与登录边界。",
+    ),
+    UncoveredSourceNotice(
+        name="X（Twitter）闪电信号",
+        milestone="M4",
+        reason="计划在 M4 通过关键词与合规镜像源间接采集并标注可信度，不假装直读。",
+    ),
+)
+
+
+def select_brief_items(
+    items: list[StoredItem],
+    max_items: int = BRIEF_MAX_ITEMS,
+) -> list[StoredItem]:
+    """Select up to 8 diverse items for the homepage brief without fabricating entries."""
+    if len(items) <= max_items:
+        return list(items)
+
+    # Prefer source diversity in the brief so one feed does not crowd out others.
+    selected: list[StoredItem] = []
+    seen_ids: set[int] = set()
+    by_source: dict[str, list[StoredItem]] = {}
+    for item in items:
+        by_source.setdefault(item.source, []).append(item)
+
+    source_order = list(by_source.keys())
+    idx = 0
+    while len(selected) < max_items and source_order:
+        progressed = False
+        for src in list(source_order):
+            bucket = by_source[src]
+            if idx < len(bucket):
+                candidate = bucket[idx]
+                if candidate.id not in seen_ids:
+                    selected.append(candidate)
+                    seen_ids.add(candidate.id)
+                    progressed = True
+                    if len(selected) >= max_items:
+                        break
+        if not progressed:
+            break
+        idx += 1
+
+    return selected
+
+
+def _esc(value: str) -> str:
+    return html.escape(value, quote=True)
+
+
+def _badge_class(credibility: str) -> str:
+    if credibility == CREDIBILITY_UNVERIFIED:
+        return "badge badge-warn"
+    return "badge badge-ok"
+
+
+def _render_brief_card(item: StoredItem) -> str:
+    pub_label = item.published_at[:10] if item.published_at else item.first_seen[:10]
+    return (
+        f'<article class="brief-card" data-channel="{_esc(item.channel)}" '
+        f'data-source="{_esc(item.source)}">\n'
+        f'  <div class="card-meta">\n'
+        f'    <span class="chip">{_esc(item.channel)}</span>\n'
+        f'    <span class="{_badge_class(item.credibility)}">{_esc(item.credibility)}</span>\n'
+        f'    <span class="meta-source">{_esc(item.source)}</span>\n'
+        f'    <time datetime="{_esc(item.published_at or item.first_seen)}">'
+        f"{_esc(pub_label)}</time>\n"
+        f"  </div>\n"
+        f'  <h3><a href="{_esc(item.url)}" target="_blank" rel="noopener noreferrer">'
+        f"{_esc(item.title)}</a></h3>\n"
+        f'  <p class="card-summary">{_esc(item.summary)}</p>\n'
+        f'  <div class="card-footer">\n'
+        f'    <a class="source-link" href="{_esc(item.url)}" target="_blank" '
+        f'rel="noopener noreferrer">查看原链接 &rarr;</a>\n'
+        f"  </div>\n"
+        f"</article>"
+    )
+
+
+def _render_channel_item(item: StoredItem) -> str:
+    pub_label = item.published_at[:10] if item.published_at else item.first_seen[:10]
+    return (
+        f'<li class="channel-item" data-title="{_esc(item.title.lower())}" '
+        f'data-summary="{_esc(item.summary.lower())}">\n'
+        f'  <div class="item-row">\n'
+        f'    <a class="item-title" href="{_esc(item.url)}" target="_blank" '
+        f'rel="noopener noreferrer">{_esc(item.title)}</a>\n'
+        f'    <span class="{_badge_class(item.credibility)}">{_esc(item.credibility)}</span>\n'
+        f"  </div>\n"
+        f'  <p class="item-summary">{_esc(item.summary)}</p>\n'
+        f'  <div class="item-meta">来源：{_esc(item.source)} · 日期：{_esc(pub_label)}</div>\n'
+        f"</li>"
+    )
+
+
+def _build_css() -> str:
+    return """\
+:root {
+  --bg: #f6f8fb;
+  --surface: #ffffff;
+  --surface-muted: #eef2f7;
+  --text: #0f172a;
+  --text-muted: #475569;
+  --border: #dbe3ee;
+  --accent: #1d4ed8;
+  --accent-soft: #eff6ff;
+  --ok-bg: #ecfdf5;
+  --ok-text: #047857;
+  --warn-bg: #fffbeb;
+  --warn-text: #b45309;
+  --err-bg: #fef2f2;
+  --err-text: #b91c1c;
+  --radius: 12px;
+  --shadow: 0 1px 3px rgba(15, 23, 42, 0.06);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB",
+    "Microsoft YaHei", sans-serif;
+  background: var(--bg);
+  color: var(--text);
+  line-height: 1.6;
+}
+
+.container {
+  max-width: 1120px;
+  margin: 0 auto;
+  padding: 24px 16px 56px;
+}
+
+.site-header {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: flex-end;
+  gap: 16px;
+  padding-bottom: 20px;
+  border-bottom: 1px solid var(--border);
+  margin-bottom: 24px;
+}
+
+.site-header h1 {
+  margin: 0;
+  font-size: 1.75rem;
+  letter-spacing: -0.02em;
+}
+
+.subtitle {
+  margin: 6px 0 0;
+  color: var(--text-muted);
+  font-size: 0.95rem;
+}
+
+.run-health {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 12px 16px;
+  margin-bottom: 24px;
+  box-shadow: var(--shadow);
+  font-size: 0.875rem;
+}
+
+.health-pill {
+  background: var(--surface-muted);
+  padding: 4px 10px;
+  border-radius: 999px;
+  color: var(--text);
+}
+
+.health-pill.alert {
+  background: var(--err-bg);
+  color: var(--err-text);
+  font-weight: 600;
+}
+
+section {
+  margin-bottom: 32px;
+}
+
+.section-head {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 14px;
+}
+
+.section-head h2 {
+  margin: 0;
+  font-size: 1.25rem;
+}
+
+.section-note {
+  color: var(--text-muted);
+  font-size: 0.875rem;
+}
+
+.brief-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+  gap: 16px;
+}
+
+.brief-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 16px;
+  box-shadow: var(--shadow);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.card-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.78rem;
+  color: var(--text-muted);
+}
+
+.chip {
+  background: var(--accent-soft);
+  color: var(--accent);
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.badge {
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-weight: 600;
+  font-size: 0.75rem;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.badge-ok {
+  background: var(--ok-bg);
+  color: var(--ok-text);
+}
+
+.badge-warn {
+  background: var(--warn-bg);
+  color: var(--warn-text);
+}
+
+.brief-card h3 {
+  margin: 0;
+  font-size: 1rem;
+  line-height: 1.45;
+  word-break: break-word;
+}
+
+.brief-card h3 a,
+.item-title {
+  color: var(--text);
+  text-decoration: none;
+}
+
+.brief-card h3 a:hover,
+.item-title:hover {
+  color: var(--accent);
+  text-decoration: underline;
+}
+
+.card-summary,
+.item-summary {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 0.9rem;
+  word-break: break-word;
+}
+
+.card-footer {
+  margin-top: auto;
+  padding-top: 6px;
+}
+
+.source-link {
+  font-size: 0.85rem;
+  color: var(--accent);
+  text-decoration: none;
+  font-weight: 600;
+}
+
+.toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 16px;
+  align-items: center;
+}
+
+.filter-btn {
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  padding: 6px 12px;
+  border-radius: 999px;
+  cursor: pointer;
+  font-size: 0.85rem;
+}
+
+.filter-btn.active {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #ffffff;
+}
+
+.search-input {
+  margin-left: auto;
+  min-width: 220px;
+  padding: 7px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  font-size: 0.9rem;
+}
+
+.channel-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+  gap: 16px;
+}
+
+.channel-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 16px;
+  box-shadow: var(--shadow);
+}
+
+.channel-card h3 {
+  margin: 0 0 12px;
+  font-size: 1.05rem;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+
+.channel-count {
+  font-size: 0.8rem;
+  color: var(--text-muted);
+  font-weight: 500;
+}
+
+.channel-list {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.channel-item {
+  border-top: 1px solid var(--surface-muted);
+  padding-top: 10px;
+}
+
+.channel-item:first-child {
+  border-top: none;
+  padding-top: 0;
+}
+
+.item-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.item-title {
+  font-weight: 600;
+  font-size: 0.92rem;
+  word-break: break-word;
+}
+
+.item-meta {
+  font-size: 0.78rem;
+  color: var(--text-muted);
+  margin-top: 4px;
+}
+
+.empty-state {
+  color: var(--text-muted);
+  font-size: 0.875rem;
+  margin: 0;
+}
+
+.uncovered-box {
+  background: var(--surface);
+  border: 1px dashed var(--border);
+  border-radius: var(--radius);
+  padding: 16px 20px;
+}
+
+.uncovered-list {
+  margin: 8px 0 0;
+  padding-left: 20px;
+  color: var(--text-muted);
+  font-size: 0.9rem;
+}
+
+.uncovered-list li {
+  margin-bottom: 6px;
+}
+
+.site-footer {
+  margin-top: 32px;
+  padding-top: 16px;
+  border-top: 1px solid var(--border);
+  color: var(--text-muted);
+  font-size: 0.82rem;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.hidden {
+  display: none !important;
+}
+"""
+
+
+def _build_js() -> str:
+    return """\
+(function () {
+  const buttons = Array.from(document.querySelectorAll(".filter-btn"));
+  const channelCards = Array.from(document.querySelectorAll(".channel-card"));
+  const searchInput = document.getElementById("channel-search");
+  let activeChannel = "ALL";
+
+  function applyFilters() {
+    const query = (searchInput ? searchInput.value : "").trim().toLowerCase();
+    channelCards.forEach((card) => {
+      const channel = card.getAttribute("data-channel") || "";
+      const channelMatch = activeChannel === "ALL" || channel === activeChannel;
+      if (!channelMatch) {
+        card.classList.add("hidden");
+        return;
+      }
+      card.classList.remove("hidden");
+
+      const items = Array.from(card.querySelectorAll(".channel-item"));
+      items.forEach((item) => {
+        const title = item.getAttribute("data-title") || "";
+        const summary = item.getAttribute("data-summary") || "";
+        const textMatch = !query || title.includes(query) || summary.includes(query);
+        item.classList.toggle("hidden", !textMatch);
+      });
+    });
+  }
+
+  buttons.forEach((btn) => {
+    btn.addEventListener("click", () => {
+      activeChannel = btn.getAttribute("data-filter") || "ALL";
+      buttons.forEach((b) => b.classList.toggle("active", b === btn));
+      applyFilters();
+    });
+  });
+
+  if (searchInput) {
+    searchInput.addEventListener("input", applyFilters);
+  }
+})();
+"""
+
+
+def generate_static_site(
+    *,
+    items: list[StoredItem],
+    site_dir: Path,
+    audit: RunAudit | None = None,
+    generated_at: str | None = None,
+) -> Path:
+    """Render framework-free HTML, CSS, JS, and JSON data files into site_dir."""
+    site_dir = Path(site_dir)
+    site_dir.mkdir(parents=True, exist_ok=True)
+    ts = generated_at or datetime.now(UTC).isoformat()
+
+    brief_items = select_brief_items(items, max_items=BRIEF_MAX_ITEMS)
+    by_channel: dict[str, list[StoredItem]] = {channel: [] for channel in CHANNELS}
+    for item in items:
+        by_channel.setdefault(item.channel, []).append(item)
+
+    if brief_items:
+        brief_html = "\n".join(_render_brief_card(item) for item in brief_items)
+    else:
+        brief_html = (
+            '<p class="empty-state">当前暂无可展示的活跃情报条目（不编造占位内容）。'
+            "请检查源站连通性或查看运行审计日志。</p>"
+        )
+
+    channel_buttons = ['<button class="filter-btn active" data-filter="ALL">全部频道</button>']
+    for channel in CHANNELS:
+        channel_buttons.append(
+            f'<button class="filter-btn" data-filter="{_esc(channel)}">{_esc(channel)}</button>'
+        )
+
+    channel_sections: list[str] = []
+    for channel in CHANNELS:
+        channel_items = by_channel.get(channel, [])
+        if channel_items:
+            list_html = (
+                '<ul class="channel-list">\n'
+                + "\n".join(_render_channel_item(item) for item in channel_items)
+                + "\n</ul>"
+            )
+        else:
+            list_html = (
+                '<p class="empty-state">本轮 M1 采集源暂无该频道条目'
+                "（更多定向源将在 M2/M4 接入）。</p>"
+            )
+        channel_sections.append(
+            f'<section class="channel-card" data-channel="{_esc(channel)}">\n'
+            f"  <h3><span>{_esc(channel)}</span>"
+            f'<span class="channel-count">{len(channel_items)} 条</span></h3>\n'
+            f"  {list_html}\n"
+            f"</section>"
+        )
+
+    uncovered_html = "\n".join(
+        f"<li><strong>[{_esc(notice.milestone)}] {_esc(notice.name)}</strong>"
+        f"：{ _esc(notice.reason) }</li>"
+        for notice in UNCOVERED_SOURCES
+    )
+
+    if audit is not None:
+        coverage_pct = f"{audit.source_coverage * 100:.0f}%"
+        failed_names = _esc(", ".join(audit.failed_sources))
+        failed_pill = (
+            f'<span class="health-pill alert">失败源：{failed_names}</span>'
+            if audit.failed_sources
+            else '<span class="health-pill">失败源：无</span>'
+        )
+        health_html = (
+            '<div class="run-health" aria-label="最近一次运行健康状态">\n'
+            f'  <span class="health-pill">源覆盖率：{audit.succeeded_sources}/{audit.total_sources}'
+            f" ({coverage_pct})</span>\n"
+            f'  <span class="health-pill">Hits：{audit.hits}</span>\n'
+            f'  <span class="health-pill">候选：{audit.candidates}</span>\n'
+            f'  <span class="health-pill">新增：{audit.added}</span>\n'
+            f'  <span class="health-pill">在库活跃：{audit.stored}</span>\n'
+            f'  <span class="health-pill">去重：{audit.duplicates}</span>\n'
+            f'  <span class="health-pill">过滤：{audit.filtered}</span>\n'
+            f"  {failed_pill}\n"
+            "</div>"
+        )
+    else:
+        health_html = (
+            '<div class="run-health" aria-label="站点状态">\n'
+            f'  <span class="health-pill">在库活跃条目：{len(items)}</span>\n'
+            '  <span class="health-pill">模式：离线静态渲染</span>\n'
+            "</div>"
+        )
+
+    index_html = f"""<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>羊毛情报中心 · DealIntel Center</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <main class="container">
+    <header class="site-header">
+      <div>
+        <h1>羊毛情报中心 · DealIntel Center</h1>
+        <p class="subtitle">每日 08:30 CST 自动更新 · 真实来源直达 · 未核实诚实标注「待核实」</p>
+      </div>
+      <div class="section-note">最近生成：{_esc(ts)}</div>
+    </header>
+
+    {health_html}
+
+    <section aria-labelledby="brief-heading">
+      <div class="section-head">
+        <h2 id="brief-heading">今日精选简报（{len(brief_items)} 条，目标 6–8 条）</h2>
+        <span class="section-note">人话摘要 · 来源直达 · 可信度标签</span>
+      </div>
+      <div class="brief-grid">
+        {brief_html}
+      </div>
+    </section>
+
+    <section aria-labelledby="channels-heading">
+      <div class="section-head">
+        <h2 id="channels-heading">分区详情</h2>
+        <span class="section-note">按频道筛选或输入关键词快速检索</span>
+      </div>
+      <div class="toolbar">
+        {"".join(channel_buttons)}
+        <input id="channel-search" class="search-input" type="search"
+               placeholder="筛选标题或摘要关键词…">
+      </div>
+      <div class="channel-grid">
+        {"".join(channel_sections)}
+      </div>
+    </section>
+
+    <section class="uncovered-box" aria-labelledby="uncovered-heading">
+      <h2 id="uncovered-heading">未覆盖源说明（诚实标注）</h2>
+      <p class="section-note">
+        当前为 M1 核心骨架阶段（已接入 GitHub Trending 与自定义 RSS/Atom 源），
+        以下来源尚未覆盖，不伪造数据：
+      </p>
+      <ul class="uncovered-list">
+        {uncovered_html}
+      </ul>
+    </section>
+
+    <footer class="site-footer">
+      <span>DealIntel Center · M1 静态情报站（纯 HTML/CSS/JS）</span>
+      <span><a href="audit.json">运行审计 JSON</a> · <a href="data.json">条目数据 JSON</a></span>
+    </footer>
+  </main>
+  <script src="app.js" defer></script>
+</body>
+</html>
+"""
+
+    index_path = site_dir / "index.html"
+    index_path.write_text(index_html, encoding="utf-8")
+    (site_dir / "styles.css").write_text(_build_css(), encoding="utf-8")
+    (site_dir / "app.js").write_text(_build_js(), encoding="utf-8")
+    (site_dir / ".nojekyll").write_text("", encoding="utf-8")
+
+    data_payload: dict[str, Any] = {
+        "generated_at": ts,
+        "brief_count": len(brief_items),
+        "total_active": len(items),
+        "brief": [item.to_dict() for item in brief_items],
+        "items": [item.to_dict() for item in items],
+        "uncovered_sources": [
+            {"name": n.name, "milestone": n.milestone, "reason": n.reason}
+            for n in UNCOVERED_SOURCES
+        ],
+    }
+    (site_dir / "data.json").write_text(
+        json.dumps(data_payload, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+    audit_payload = (
+        audit.to_dict() if audit is not None else {"generated_at": ts, "status": "render_only"}
+    )
+    (site_dir / "audit.json").write_text(
+        json.dumps(audit_payload, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+    return index_path
