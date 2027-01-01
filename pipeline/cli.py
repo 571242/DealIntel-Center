@@ -102,6 +102,19 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Maximum items to keep per hot-list collector (default: 15).",
     )
     run_cmd.add_argument(
+        "--blockwords",
+        default=os.environ.get("DEALINTEL_BLOCKWORDS"),
+        help=(
+            "Comma- or newline-separated blockword terms or regex rules (re:<pattern> or "
+            "/<pattern>/) dropped before deduplication and storage."
+        ),
+    )
+    run_cmd.add_argument(
+        "--blockwords-file",
+        default=os.environ.get("DEALINTEL_BLOCKWORDS_FILE"),
+        help="Path to a UTF-8 blockword rules file (one rule per line; # comments ignored).",
+    )
+    run_cmd.add_argument(
         "--fail-on-source-error",
         action="store_true",
         default=os.environ.get("DEALINTEL_FAIL_ON_SOURCE_ERROR", "1") == "1",
@@ -141,6 +154,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Rendered static site to {index_path} ({len(active_items)} active items)")
         return 0
 
+    blockwords_file_arg = (args.blockwords_file or "").strip()
     config = PipelineConfig(
         db_path=Path(args.db_path),
         cache_dir=Path(args.cache_dir),
@@ -155,6 +169,8 @@ def main(argv: list[str] | None = None) -> int:
         rss_feeds_env=os.environ.get("DEALINTEL_RSS_FEEDS"),
         hotlist_sources_env=args.hotlist_sources,
         hotlist_limit=max(1, args.hotlist_limit),
+        blockwords_env=args.blockwords,
+        blockwords_file=Path(blockwords_file_arg) if blockwords_file_arg else None,
     )
     audit = run_pipeline(config)
     print(json.dumps(audit.to_dict(), ensure_ascii=False, indent=2))
