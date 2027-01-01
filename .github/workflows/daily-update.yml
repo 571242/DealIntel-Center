@@ -46,10 +46,12 @@ jobs:
           restore-keys: |
             dealintel-state-
 
-      - name: Run M1 collection pipeline and static site generator
+      - name: Run M2 collection pipeline and static site generator
         id: run_pipeline
         env:
           DEALINTEL_RSS_FEEDS: ${{ secrets.DEALINTEL_RSS_FEEDS }}
+          DEALINTEL_HOTLIST_SOURCES: ${{ vars.DEALINTEL_HOTLIST_SOURCES }}
+          DEALINTEL_HOTLIST_LIMIT: ${{ vars.DEALINTEL_HOTLIST_LIMIT }}
           DEALINTEL_DB_PATH: storage/dealintel.db
           DEALINTEL_SITE_DIR: site
           DEALINTEL_CACHE_DIR: storage/cache

@@ -24,9 +24,12 @@ class UncoveredSourceNotice:
 
 UNCOVERED_SOURCES: tuple[UncoveredSourceNotice, ...] = (
     UncoveredSourceNotice(
-        name="微博 / 知乎 / B站 / 抖音 / HackerNews 多平台热榜",
+        name="微博 / 知乎 / 抖音热榜（Tier-2 登录敏感源，默认关闭）",
         milestone="M2",
-        reason="计划在 M2 热榜层接入 6+ 平台热榜与自适应抓取间隔。",
+        reason=(
+            "受登录墙或地区风控限制，默认未启用；可通过 DEALINTEL_HOTLIST_SOURCES 手动开启，"
+            "遇 401/403 或登录跳转自动优雅降级，绝不绕过登录墙。"
+        ),
     ),
     UncoveredSourceNotice(
         name="LINUX DO 福利·AI·开源板块 / Reddit / 官网活动页",
@@ -559,8 +562,8 @@ def generate_static_site(
             )
         else:
             list_html = (
-                '<p class="empty-state">本轮 M1 采集源暂无该频道条目'
-                "（更多定向源将在 M2/M4 接入）。</p>"
+                '<p class="empty-state">本轮 M2 采集源暂无该频道条目'
+                "（更多定向源将在 M4 接入）。</p>"
             )
         channel_sections.append(
             f'<section class="channel-card" data-channel="{_esc(channel)}">\n'
@@ -653,8 +656,9 @@ def generate_static_site(
     <section class="uncovered-box" aria-labelledby="uncovered-heading">
       <h2 id="uncovered-heading">未覆盖源说明（诚实标注）</h2>
       <p class="section-note">
-        当前为 M1 核心骨架阶段（已接入 GitHub Trending 与自定义 RSS/Atom 源），
-        以下来源尚未覆盖，不伪造数据：
+        当前为 M2 热榜层阶段（已默认接入 GitHub Trending、RSS/Atom 与 Hacker News / V2EX /
+        掘金 / 少数派 / 百度热搜 / 今日头条 / B站 7 个公开热榜平台），
+        以下来源尚未默认覆盖，不伪造数据：
       </p>
       <ul class="uncovered-list">
         {uncovered_html}
@@ -662,7 +666,7 @@ def generate_static_site(
     </section>
 
     <footer class="site-footer">
-      <span>DealIntel Center · M1 静态情报站（纯 HTML/CSS/JS）</span>
+      <span>DealIntel Center · M2 静态情报站（纯 HTML/CSS/JS）</span>
       <span><a href="audit.json">运行审计 JSON</a> · <a href="data.json">条目数据 JSON</a></span>
     </footer>
   </main>

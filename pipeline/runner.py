@@ -7,9 +7,18 @@ from pathlib import Path
 
 from collectors.base import BaseCollector
 from collectors.github_trending import GitHubTrendingCollector
+from collectors.hotlist import (
+    DEFAULT_HOTLIST_LIMIT,
+    build_hotlist_collectors,
+    resolve_hotlist_sources,
+)
 from collectors.http_client import RateLimitedCachedHttpClient
 from collectors.models import CollectorResult, Item
-from collectors.rss import RssCollector, parse_rss_feeds_env
+from collectors.rss import (
+    RssCollector,
+    filter_overlapping_rss_feeds,
+    parse_rss_feeds_env,
+)
 from pipeline.audit import RunAudit, write_audit_logs
 from pipeline.channels import build_plain_summary, determine_credibility, map_channel
 from pipeline.normalize import normalize_url
@@ -27,6 +36,8 @@ class PipelineConfig:
     http_cache_ttl: int = 1800
     item_ttl_hours: int = 72
     rss_feeds_env: str | None = None
+    hotlist_sources_env: str | None = None
+    hotlist_limit: int = DEFAULT_HOTLIST_LIMIT
     allow_localhost_urls: bool = False
 
 
@@ -36,11 +47,28 @@ def build_default_collectors(config: PipelineConfig) -> list[BaseCollector]:
         min_interval_seconds=config.min_request_interval,
         default_ttl_seconds=config.http_cache_ttl,
     )
+    active_hotlist_specs = resolve_hotlist_sources(config.hotlist_sources_env)
+    active_hotlist_keys = {spec.key for spec in active_hotlist_specs}
+    is_custom_rss = bool(config.rss_feeds_env and config.rss_feeds_env.strip())
+    rss_feeds = filter_overlapping_rss_feeds(
+        parse_rss_feeds_env(config.rss_feeds_env),
+        active_hotlist_keys=active_hotlist_keys,
+        is_custom_env=is_custom_rss,
+    )
+
     collectors: list[BaseCollector] = [
         GitHubTrendingCollector(http_client=http_client, ttl_seconds=config.http_cache_ttl),
     ]
-    for feed in parse_rss_feeds_env(config.rss_feeds_env):
+    for feed in rss_feeds:
         collectors.append(RssCollector(http_client=http_client, feed=feed))
+    collectors.extend(
+        build_hotlist_collectors(
+            http_client=http_client,
+            sources_spec=config.hotlist_sources_env,
+            limit=config.hotlist_limit,
+            ttl_seconds=config.http_cache_ttl,
+        )
+    )
     return collectors
 
 
@@ -50,7 +78,7 @@ def run_pipeline(
     collectors: Sequence[BaseCollector] | None = None,
     now: datetime | None = None,
 ) -> RunAudit:
-    """Execute M1 pipeline: collect -> normalize/dedupe -> store/archive -> site -> audit."""
+    """Execute M2 pipeline: collect -> normalize/dedupe -> store/archive -> site -> audit."""
     run_dt = now or datetime.now(UTC)
     run_at = (
         run_dt.astimezone(UTC).isoformat()

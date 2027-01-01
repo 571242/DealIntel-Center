@@ -211,7 +211,8 @@ class RateLimitedCachedHttpClient:
             )
 
         text = raw_bytes.decode("utf-8", errors="replace")
-        self._save_cache(url, status_code, resp_headers, text)
+        if 200 <= status_code < 300:
+            self._save_cache(url, status_code, resp_headers, text)
         return HttpResponse(
             url=url,
             status_code=status_code,

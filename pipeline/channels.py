@@ -48,11 +48,27 @@ def map_channel(category_hint: str) -> str:
     return "AI·科技情报"
 
 
+def _is_int(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _has_hotlist_metadata(raw: dict[str, object]) -> bool:
+    return bool(
+        _is_int(raw.get("rank"))
+        or _is_int(raw.get("hot_value"))
+        or str(raw.get("hot_label") or "").strip()
+        or _is_int(raw.get("comments"))
+    )
+
+
 def determine_credibility(item: Item) -> str:
     """Mark unverified or incomplete items as 待核实 instead of fabricating details."""
     raw = item.raw or {}
     if raw.get("verified_source") is False:
         return CREDIBILITY_UNVERIFIED
+
+    if _has_hotlist_metadata(raw):
+        return CREDIBILITY_VERIFIED
 
     description = str(raw.get("description") or "").strip()
     has_metadata = bool(description or raw.get("stars") is not None or item.published_at)
@@ -75,15 +91,35 @@ def build_plain_summary(item: Item, credibility: str) -> str:
     if description:
         parts.append(description[:160] + ("…" if len(description) > 160 else ""))
 
+    meta_bits: list[str] = []
+    platform = str(raw.get("platform") or "").strip()
+    rank = raw.get("rank")
+    hot_label = str(raw.get("hot_label") or "").strip()
+    hot_value = raw.get("hot_value")
+    comments = raw.get("comments")
+
+    if platform:
+        meta_bits.append(f"平台：{platform}")
+    if _is_int(rank):
+        meta_bits.append(f"排名：#{rank}")
+    if hot_label:
+        if hot_label.startswith(("热度", "热搜")):
+            meta_bits.append(hot_label)
+        else:
+            meta_bits.append(f"热度：{hot_label}")
+    elif _is_int(hot_value):
+        meta_bits.append(f"热度：{hot_value:,}")
+    if _is_int(comments):
+        meta_bits.append(f"讨论：{comments:,}")
+
     language = raw.get("language")
     stars = raw.get("stars")
     stars_today = raw.get("stars_today")
-    meta_bits: list[str] = []
     if language:
         meta_bits.append(f"语言：{language}")
-    if isinstance(stars, int):
+    if _is_int(stars):
         meta_bits.append(f"Stars：{stars:,}")
-    if isinstance(stars_today, int):
+    if _is_int(stars_today):
         meta_bits.append(f"今日新增：{stars_today:,}")
 
     if meta_bits:

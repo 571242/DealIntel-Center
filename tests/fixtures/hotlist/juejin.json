@@ -1,0 +1,36 @@
+{
+  "err_no": 0,
+  "err_msg": "success",
+  "data": [
+    {
+      "content": {
+        "content_id": "7451234567890",
+        "title": "SQLite 单文件高并发读写实战指南",
+        "brief": "深入剖析 WAL 模式、索引设计与归档表策略。"
+      },
+      "content_counter": {
+        "hot_rank": 98210,
+        "view": 15200,
+        "like": 420,
+        "comment_count": 53
+      },
+      "author": {
+        "name": "数据库老司机"
+      }
+    },
+    {
+      "content": {
+        "content_id": "7451234567891",
+        "title": "用纯 HTML/CSS/JS 构建零框架静态情报站",
+        "brief": ""
+      },
+      "content_counter": {
+        "hot_rank": 64300,
+        "comment_count": 21
+      },
+      "author": {
+        "name": "前端极简派"
+      }
+    }
+  ]
+}

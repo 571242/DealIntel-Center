@@ -6,6 +6,7 @@ import os
 import sys
 from pathlib import Path
 
+from collectors.hotlist import parse_hotlist_limit_env
 from pipeline.runner import PipelineConfig, run_pipeline
 from pipeline.site_generator import generate_static_site
 from storage.db import SQLiteStorage
@@ -15,7 +16,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="dealintel",
         description=(
-            "DealIntel Center M1 CLI: collect, store, archive, audit, and render static site."
+            "DealIntel Center M2 CLI: collect, store, archive, audit, and render static site."
         ),
     )
     sub = parser.add_subparsers(dest="command", required=True)
@@ -61,6 +62,20 @@ def _build_parser() -> argparse.ArgumentParser:
         type=int,
         default=int(os.environ.get("DEALINTEL_ITEM_TTL_HOURS", "72")),
         help="Active item expiry TTL in hours before automatic archiving.",
+    )
+    run_cmd.add_argument(
+        "--hotlist-sources",
+        default=os.environ.get("DEALINTEL_HOTLIST_SOURCES"),
+        help=(
+            "Comma-separated hot-list sources or tiers (default/tier1, tier2, all, none, "
+            "or keys like hackernews,v2ex,weibo; prefix with - to exclude)."
+        ),
+    )
+    run_cmd.add_argument(
+        "--hotlist-limit",
+        type=int,
+        default=parse_hotlist_limit_env(os.environ.get("DEALINTEL_HOTLIST_LIMIT")),
+        help="Maximum items to keep per hot-list collector (default: 15).",
     )
     run_cmd.add_argument(
         "--fail-on-source-error",
@@ -111,6 +126,8 @@ def main(argv: list[str] | None = None) -> int:
         http_cache_ttl=args.cache_ttl,
         item_ttl_hours=args.item_ttl_hours,
         rss_feeds_env=os.environ.get("DEALINTEL_RSS_FEEDS"),
+        hotlist_sources_env=args.hotlist_sources,
+        hotlist_limit=max(1, args.hotlist_limit),
     )
     audit = run_pipeline(config)
     print(json.dumps(audit.to_dict(), ensure_ascii=False, indent=2))
